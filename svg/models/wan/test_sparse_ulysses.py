@@ -98,8 +98,8 @@ def test_compute_per_head_burden():
 
     # Head 0: 100% blocks → density ≈ 1.0
     assert abs(density[0].item() - 1.0) < 0.01, f"Head 0 density should be ~1.0, got {density[0]}"
-    # Head 3: 25% blocks → density ≈ 0.25
-    assert abs(density[3].item() - 0.25) < 0.01, f"Head 3 density should be ~0.25, got {density[3]}"
+    # Head 3: 25% blocks → density ≈ 0.2 (int(10*0.25)=2, 2/10=0.2)
+    assert abs(density[3].item() - 0.20) < 0.01, f"Head 3 density should be ~0.20, got {density[3]}"
     # Head 0 should have max active blocks
     assert active_blocks[0] > active_blocks[3], "Head 0 should have more active blocks than head 3"
 
