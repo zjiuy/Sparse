@@ -15,11 +15,14 @@ import torch
 from sparse_ulysses_v2 import (
     _uniform_a2a_seq_to_head,
     _uniform_a2a_head_to_seq,
+    _uniform_a2a_seq_to_head_fused,
     _balanced_head_redistribute,
+    _balanced_head_redistribute_multi,
     _balanced_a2a_head_to_seq,
     _redistribute_head_meta,
     compute_per_head_burden,
     all_gather_head_stats,
+    all_gather_head_stats_fused,
 )
 from svg.parallel.sparse_hcp import solve_optimal_head_allocation as solve_head_allocation
 
@@ -102,6 +105,74 @@ def test_all_gather_single():
     print("  ✓ all_gather_head_stats (P=1)")
 
 
+def test_all_gather_fused_single():
+    """all_gather_head_stats_fused P=1 returns both density and blocks."""
+    H = 4
+    density = torch.tensor([1.0, 2.0])
+    blocks = torch.tensor([10.0, 20.0])
+    ids = torch.tensor([2, 0])
+    out_d, out_b = all_gather_head_stats_fused(density, blocks, ids, H, cp_group=None)
+    assert out_d[0] == 2.0 and out_d[2] == 1.0
+    assert out_b[0] == 20.0 and out_b[2] == 10.0
+    assert out_d[1] == 0.0 and out_b[1] == 0.0
+    print("  ✓ all_gather_head_stats_fused (P=1)")
+
+
+def test_uniform_a2a_fused_single():
+    """Fused uniform A2A must equal separate calls (P=1)."""
+    B, H, S, D = 1, 8, 64, 16
+    q = torch.randn(B, H, S, D)
+    k = torch.randn(B, H, S, D)
+    v = torch.randn(B, H, S, D)
+
+    # Separate calls
+    q_sep = _uniform_a2a_seq_to_head(q, cp_group=None)
+    k_sep = _uniform_a2a_seq_to_head(k, cp_group=None)
+    v_sep = _uniform_a2a_seq_to_head(v, cp_group=None)
+
+    # Fused call
+    q_f, k_f, v_f = _uniform_a2a_seq_to_head_fused(q, k, v, cp_group=None)
+
+    assert q_f.shape == q_sep.shape
+    assert torch.allclose(q_f, q_sep), "fused q mismatch"
+    assert torch.allclose(k_f, k_sep), "fused k mismatch"
+    assert torch.allclose(v_f, v_sep), "fused v mismatch"
+    print("  ✓ uniform a2a fused = separate (P=1)")
+
+
+def test_balanced_multi_single():
+    """_balanced_head_redistribute_multi P=1: N tensors routed correctly."""
+    B, H, S, D = 1, 6, 32, 8
+    q = torch.randn(B, H, S, D)
+    k = torch.randn(B, H, S, D)
+    # Metadata with different dtypes
+    labels = torch.randint(0, 5, (B, H, S), dtype=torch.long)
+    dynmap = torch.rand(B, H, 3, 4) > 0.5  # bool
+
+    idx_list = [2, 0, 4, 1, 3, 5]
+    num_list = [H]
+    src_num_list = [H]
+
+    moved = _balanced_head_redistribute_multi(
+        [q, k, labels, dynmap],
+        cp_group=None, idx_list=idx_list,
+        num_list=num_list, src_num_list=src_num_list,
+    )
+    q_b, k_b, labels_b, dynmap_b = moved
+
+    # Compare with separate calls.
+    q_exp = _balanced_head_redistribute(q, None, idx_list, num_list, src_num_list)
+    assert torch.allclose(q_b, q_exp), "fused q mismatch"
+
+    labels_exp = _redistribute_head_meta(labels, None, idx_list, num_list, src_num_list)
+    assert torch.equal(labels_b, labels_exp), f"fused labels mismatch: {labels_b} vs {labels_exp}"
+
+    dynmap_exp = _redistribute_head_meta(dynmap, None, idx_list, num_list, src_num_list)
+    assert torch.equal(dynmap_b, dynmap_exp), "fused dynmap mismatch"
+
+    print("  ✓ balanced redistribute multi = separate (P=1)")
+
+
 if __name__ == "__main__":
     print("=" * 60)
     print("Sparse Ulysses V2 — standalone tests")
@@ -110,5 +181,8 @@ if __name__ == "__main__":
     test_redistribute_meta_single()
     test_burden_and_alloc()
     test_all_gather_single()
+    test_all_gather_fused_single()
+    test_uniform_a2a_fused_single()
+    test_balanced_multi_single()
     print("=" * 60)
     print("All V2 standalone tests passed! ✅")

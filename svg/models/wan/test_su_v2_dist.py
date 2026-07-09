@@ -26,7 +26,9 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sparse_ulysses_v2 import (
     _uniform_a2a_seq_to_head,
     _uniform_a2a_head_to_seq,
+    _uniform_a2a_seq_to_head_fused,
     _balanced_head_redistribute,
+    _balanced_head_redistribute_multi,
     _balanced_a2a_head_to_seq,
     _redistribute_head_meta,
 )
@@ -149,6 +151,82 @@ def test_int_meta_redistribute(rank, P, device):
     return ok
 
 
+def test_uniform_a2a_fused(rank, P, device):
+    """Fused uniform A2A (1 call) must equal separate calls (3 calls)."""
+    B, H, S, D = 1, P * 3, 64, 16
+    S_local = S // P
+    x_global = _make_global_qkv(B, H, S, D, device)
+    q_shard = x_global[:, :, rank * S_local:(rank + 1) * S_local, :].contiguous()
+    k_shard = torch.randn_like(q_shard)
+    v_shard = torch.randn_like(q_shard)
+
+    # Separate
+    q_s = _uniform_a2a_seq_to_head(q_shard, dist.group.WORLD)
+    k_s = _uniform_a2a_seq_to_head(k_shard, dist.group.WORLD)
+    v_s = _uniform_a2a_seq_to_head(v_shard, dist.group.WORLD)
+
+    # Fused
+    q_f, k_f, v_f = _uniform_a2a_seq_to_head_fused(
+        q_shard, k_shard, v_shard, dist.group.WORLD
+    )
+
+    err_q = (q_f - q_s).abs().max().item()
+    err_k = (k_f - k_s).abs().max().item()
+    err_v = (v_f - v_s).abs().max().item()
+    shape_ok = q_f.shape == q_s.shape and k_f.shape == k_s.shape and v_f.shape == v_s.shape
+
+    ok = shape_ok and err_q < 1e-4 and err_k < 1e-4 and err_v < 1e-4
+    print(f"[rank {rank}] uniform-fused: shapes_ok={shape_ok} "
+          f"err_q={err_q:.2e} err_k={err_k:.2e} err_v={err_v:.2e} "
+          f"{'✓' if ok else '✗ FAIL'}", flush=True)
+    return ok
+
+
+def test_balanced_multi_roundtrip(rank, P, device):
+    """Fused multi-tensor redistribute must equal separate calls."""
+    B, H, S, D = 1, P * 3, 64, 16
+    S_local = S // P
+    x_global = _make_global_qkv(B, H, S, D, device)
+    x_shard = x_global[:, :, rank * S_local:(rank + 1) * S_local, :].contiguous()
+
+    # Start from uniform head-parallel.
+    q_u = _uniform_a2a_seq_to_head(x_shard, dist.group.WORLD)
+
+    idx_list = list(reversed(range(H)))
+    base = H // P
+    num_list = [base] * P
+    if P >= 2 and base >= 1:
+        num_list[0] += 1
+        num_list[-1] -= 1
+    src_num_list = [H // P] * P
+
+    # Create test metadata tensors with different dtypes.
+    B_val = q_u.shape[0]
+    H_u = q_u.shape[1]
+    labels = torch.randint(1, 10, (B_val, H_u, S), device=device, dtype=torch.long)
+    dynmap = torch.rand(B_val, H_u, 4, 6, device=device) > 0.5  # bool tensor
+
+    # Separate
+    q_sep = _balanced_head_redistribute(q_u, dist.group.WORLD, idx_list, num_list, src_num_list)
+    l_sep = _redistribute_head_meta(labels, dist.group.WORLD, idx_list, num_list, src_num_list)
+    d_sep = _redistribute_head_meta(dynmap, dist.group.WORLD, idx_list, num_list, src_num_list)
+
+    # Fused
+    moved = _balanced_head_redistribute_multi(
+        [q_u, labels, dynmap],
+        dist.group.WORLD, idx_list, num_list, src_num_list,
+    )
+    q_f, l_f, d_f = moved
+
+    ok_q = torch.allclose(q_f, q_sep)
+    ok_l = torch.equal(l_f, l_sep)
+    ok_d = torch.equal(d_f, d_sep)
+    ok = ok_q and ok_l and ok_d
+    print(f"[rank {rank}] balanced-multi: q={ok_q} labels={ok_l} dynmap={ok_d} "
+          f"{'✓' if ok else '✗ FAIL'}", flush=True)
+    return ok
+
+
 def main():
     rank, world_size, local_rank = _setup()
     device = torch.device(f"cuda:{local_rank}")
@@ -169,6 +247,10 @@ def main():
     results.append(test_balanced_roundtrip(rank, world_size, device))
     dist.barrier()
     results.append(test_int_meta_redistribute(rank, world_size, device))
+    dist.barrier()
+    results.append(test_uniform_a2a_fused(rank, world_size, device))
+    dist.barrier()
+    results.append(test_balanced_multi_roundtrip(rank, world_size, device))
     dist.barrier()
 
     # Reduce pass/fail across ranks.

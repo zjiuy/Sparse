@@ -28,6 +28,7 @@ shared dependency is the pure, stateless allocation solver in
 Tensor format: [B, H, S, D] throughout (SVG convention).
 """
 
+import os
 import time
 from typing import Dict, List, Optional, Tuple
 
@@ -36,6 +37,10 @@ import torch.distributed as dist
 
 # Pure, stateless allocation solver (DP for 2 GPUs, LPT for >2). Reused — no copy.
 from svg.parallel.sparse_hcp import solve_optimal_head_allocation as solve_head_allocation
+
+# Env-var toggle for before/after comparison.
+# Set SVG_V2_NO_FUSION=1 to run the old separate-NCCL-calls path.
+_V2_FUSION = os.environ.get("SVG_V2_NO_FUSION") is None
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -108,6 +113,34 @@ def _uniform_a2a_head_to_seq(x: torch.Tensor, cp_group) -> torch.Tensor:
     output = output.permute(1, 0, 2, 3, 4).contiguous()  # [B, P, H/P, S/P, D]
     output = output.reshape(B, H, S_local, D)
     return output
+
+
+def _uniform_a2a_seq_to_head_fused(
+    q_shard: torch.Tensor,
+    k_shard: torch.Tensor,
+    v_shard: torch.Tensor,
+    cp_group,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused uniform Ulysses: 1 all-to-all for Q+K+V (was 3).
+
+    Input:  q_shard, k_shard, v_shard  each [B, H, S/P, D]
+    Output: q_u, k_u, v_u               each [B, H/P, S, D]
+
+    Uses per-head interleaving (q0,k0,v0,q1,k1,v1,...) so that the A2A's
+    positional head grouping splits heads evenly across q/k/v sources,
+    producing results identical to three separate calls.
+    """
+    B, H, S_local, D = q_shard.shape
+    # Interleave at per-head granularity: stack → [B, H, 3, S/P, D], then
+    # reshape to [B, 3*H, S/P, D] giving q0,k0,v0,q1,k1,v1,q2,k2,v2,...
+    qkv = torch.stack([q_shard, k_shard, v_shard], dim=2)
+    qkv = qkv.reshape(B, H * 3, S_local, D)
+    # One all-to-all instead of three
+    qkv_u = _uniform_a2a_seq_to_head(qkv, cp_group)  # [B, 3*H/P, S, D]
+    # Un-interleave: [B, H/P, 3, S, D] then split along dim=2
+    qkv_u = qkv_u.reshape(B, qkv_u.shape[1] // 3, 3, qkv_u.shape[2], D)
+    q_u, k_u, v_u = qkv_u[:, :, 0], qkv_u[:, :, 1], qkv_u[:, :, 2]
+    return q_u.contiguous(), k_u.contiguous(), v_u.contiguous()
 
 
 def _balanced_head_redistribute(
@@ -315,6 +348,71 @@ def _redistribute_head_meta(
     return out
 
 
+def _balanced_head_redistribute_multi(
+    tensors: List[torch.Tensor],
+    cp_group,
+    idx_list: List[int],
+    num_list: List[int],
+    src_num_list: List[int],
+) -> List[torch.Tensor]:
+    """Fused balanced redistribution: 1 all-to-all for N tensors (was N calls).
+
+    All tensors share the SAME head routing (idx_list/num_list). Each has shape
+    [B, H_src, *trailing_dims]. Tensors with different dtypes are temporarily
+    cast to float32; output tensors are cast back to their original dtypes.
+
+    Returns a list of [B, H_dst, *trailing_dims] in the same order as input.
+    """
+    if len(tensors) == 0:
+        return []
+
+    P = dist.get_world_size(cp_group) if cp_group is not None else 1
+    B = tensors[0].shape[0]
+    H_src = tensors[0].shape[1]
+
+    # Flatten each tensor to [B, H_src, F_i], tracking original info.
+    flat_parts = []
+    meta = []  # (orig_shape, trailing, F_i, orig_dtype)
+    for t in tensors:
+        trailing = t.shape[2:]
+        orig_dtype = t.dtype
+        # Cast non-float dtypes to float32 for the collective.
+        if t.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            t_float = t.float()
+        else:
+            t_float = t
+        flat = t_float.reshape(B, H_src, -1)
+        flat_parts.append(flat)
+        meta.append((t.shape, trailing, flat.shape[-1], orig_dtype))
+
+    # Concatenate: [B, H_src, F_total]
+    fused = torch.cat(flat_parts, dim=-1)
+
+    # Redistribute using existing primitive (treat F_total as D, insert S=1).
+    fused_4d = fused.unsqueeze(2)  # [B, H_src, 1, F_total]
+    out_4d = _balanced_head_redistribute(
+        fused_4d.to(tensors[0].device), cp_group, idx_list, num_list, src_num_list
+    )
+    # out_4d: [B, H_dst, 1, F_total]
+    H_dst = out_4d.shape[1]
+    fused_out = out_4d.squeeze(2)  # [B, H_dst, F_total]
+
+    # Split and restore shapes + dtypes.
+    results = []
+    offset = 0
+    for orig_shape, trailing, F_i, orig_dtype in meta:
+        chunk = fused_out[:, :, offset:offset + F_i]
+        # Restore original shape.
+        chunk = chunk.reshape(B, H_dst, *trailing)
+        # Cast back to original dtype if needed.
+        if chunk.dtype != orig_dtype:
+            chunk = chunk.to(orig_dtype)
+        results.append(chunk)
+        offset += F_i
+
+    return results
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Stats Collection
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -375,6 +473,62 @@ def all_gather_head_stats(
     valid = all_ids >= 0
     out[all_ids[valid]] = all_stats[valid]
     return out
+
+
+def all_gather_head_stats_fused(
+    local_density: torch.Tensor,       # [H_local]
+    local_blocks: torch.Tensor,        # [H_local]
+    local_head_ids: torch.Tensor,      # [H_local] global ids
+    num_heads: int,
+    cp_group,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Fused all-gather for density+blocks: 2 all_gather calls (was 6).
+
+    Optimization over calling all_gather_head_stats() twice:
+      - Removes the h_counts probe (uniform layout → fixed H/P per rank).
+      - Packs density+blocks into [H_local, 2] so one all_gather handles both.
+
+    Returns: (global_density[H], global_blocks[H]) as float tensors.
+    """
+    P = dist.get_world_size(cp_group) if cp_group is not None else 1
+    device = local_density.device
+
+    if P == 1:
+        out_d = torch.zeros(num_heads, dtype=torch.float, device=device)
+        out_b = torch.zeros(num_heads, dtype=torch.float, device=device)
+        ids = local_head_ids.long()
+        out_d[ids] = local_density.float()
+        out_b[ids] = local_blocks.float()
+        return out_d, out_b
+
+    H_per_rank = num_heads // P
+    H_local = local_density.numel()
+
+    # Pack density + blocks into [H_local, 2].
+    local_packed = torch.stack(
+        [local_density.float(), local_blocks.float()], dim=-1
+    )  # [H_local, 2]
+
+    pad_ids = torch.full((H_per_rank,), -1, dtype=torch.long, device=device)
+    pad_stats = torch.zeros((H_per_rank, 2), dtype=torch.float, device=device)
+    pad_ids[:H_local] = local_head_ids.long()
+    pad_stats[:H_local] = local_packed
+
+    buf_ids = [torch.zeros_like(pad_ids) for _ in range(P)]
+    buf_stats = [torch.zeros_like(pad_stats) for _ in range(P)]
+    dist.all_gather(buf_ids, pad_ids, group=cp_group)     # call 1 of 2
+    dist.all_gather(buf_stats, pad_stats, group=cp_group)  # call 2 of 2
+
+    all_ids = torch.cat(buf_ids)
+    all_stats = torch.cat(buf_stats)  # [P * H_per_rank, 2]
+    valid = all_ids >= 0
+
+    out_d = torch.zeros(num_heads, dtype=torch.float, device=device)
+    out_b = torch.zeros(num_heads, dtype=torch.float, device=device)
+    valid_ids = all_ids[valid]
+    out_d[valid_ids] = all_stats[valid, 0]
+    out_b[valid_ids] = all_stats[valid, 1]
+    return out_d, out_b
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -455,9 +609,14 @@ class SparseUlyssesV2Attention:
         # ① Uniform All-to-All: seq → head parallel
         # ================================================================
         t0 = time.time()
-        q_u = _uniform_a2a_seq_to_head(q_shard, self.cp_group)
-        k_u = _uniform_a2a_seq_to_head(k_shard, self.cp_group)
-        v_u = _uniform_a2a_seq_to_head(v_shard, self.cp_group)
+        if _V2_FUSION:
+            q_u, k_u, v_u = _uniform_a2a_seq_to_head_fused(
+                q_shard, k_shard, v_shard, self.cp_group
+            )
+        else:
+            q_u = _uniform_a2a_seq_to_head(q_shard, self.cp_group)
+            k_u = _uniform_a2a_seq_to_head(k_shard, self.cp_group)
+            v_u = _uniform_a2a_seq_to_head(v_shard, self.cp_group)
         if query.is_cuda:
             torch.cuda.synchronize()
         a2a1_ms = (time.time() - t0) * 1000.0
@@ -507,8 +666,13 @@ class SparseUlyssesV2Attention:
             dynamic_map, qc_sizes_v, kc_sizes_v
         )
         local_ids_t = torch.tensor(uniform_local_ids, device=query.device)
-        global_density = all_gather_head_stats(local_density, local_ids_t, H, self.cp_group)
-        global_blocks = all_gather_head_stats(local_blocks, local_ids_t, H, self.cp_group)
+        if _V2_FUSION:
+            global_density, global_blocks = all_gather_head_stats_fused(
+                local_density, local_blocks, local_ids_t, H, self.cp_group
+            )
+        else:
+            global_density = all_gather_head_stats(local_density, local_ids_t, H, self.cp_group)
+            global_blocks = all_gather_head_stats(local_blocks, local_ids_t, H, self.cp_group)
 
         burden_sp = (1.0 - global_density).tolist()
         burden_blk = global_blocks.tolist()
@@ -539,27 +703,46 @@ class SparseUlyssesV2Attention:
         # ④ Balanced All-to-All: redistribute WHOLE heads (QKV + metadata)
         # ================================================================
         t2 = time.time()
-        q_b = _balanced_head_redistribute(q_u, self.cp_group, idx_list, num_list, src_num_list)
-        k_b = _balanced_head_redistribute(k_u, self.cp_group, idx_list, num_list, src_num_list)
-        v_b = _balanced_head_redistribute(v_u, self.cp_group, idx_list, num_list, src_num_list)
 
+        # Reshape labels to per-head view before redistribution.
         qlabels_v = qlabels.view(B, H_u, S)
         klabels_v = klabels.view(B, H_u, S)
-        qlabels_b = _redistribute_head_meta(qlabels_v, self.cp_group, idx_list, num_list, src_num_list)
-        klabels_b = _redistribute_head_meta(klabels_v, self.cp_group, idx_list, num_list, src_num_list)
-        dynmap_b = _redistribute_head_meta(dynamic_map, self.cp_group, idx_list, num_list, src_num_list)
-        qc_sizes_b = _redistribute_head_meta(qc_sizes_v, self.cp_group, idx_list, num_list, src_num_list)
-        kc_sizes_b = _redistribute_head_meta(kc_sizes_v, self.cp_group, idx_list, num_list, src_num_list)
+
+        if _V2_FUSION:
+            # -- Fused QKV redistribution (1 call instead of 3) --
+            q_b, k_b, v_b = _balanced_head_redistribute_multi(
+                [q_u, k_u, v_u],
+                self.cp_group, idx_list, num_list, src_num_list,
+            )
+            # -- Fused metadata redistribution (1 call instead of 5-7) --
+            meta_tensors = [qlabels_v, klabels_v, dynamic_map, qc_sizes_v, kc_sizes_v]
+            if is_ear:
+                meta_tensors.extend([qcentroids_v, kcentroids_v])
+            meta_moved = _balanced_head_redistribute_multi(
+                meta_tensors,
+                self.cp_group, idx_list, num_list, src_num_list,
+            )
+            qlabels_b, klabels_b, dynmap_b, qc_sizes_b, kc_sizes_b = meta_moved[:5]
+            if is_ear:
+                qcent_b, kcent_b = meta_moved[5], meta_moved[6]
+        else:
+            # -- Original: 3+5~7 separate calls --
+            q_b = _balanced_head_redistribute(q_u, self.cp_group, idx_list, num_list, src_num_list)
+            k_b = _balanced_head_redistribute(k_u, self.cp_group, idx_list, num_list, src_num_list)
+            v_b = _balanced_head_redistribute(v_u, self.cp_group, idx_list, num_list, src_num_list)
+            qlabels_b = _redistribute_head_meta(qlabels_v, self.cp_group, idx_list, num_list, src_num_list)
+            klabels_b = _redistribute_head_meta(klabels_v, self.cp_group, idx_list, num_list, src_num_list)
+            dynmap_b = _redistribute_head_meta(dynamic_map, self.cp_group, idx_list, num_list, src_num_list)
+            qc_sizes_b = _redistribute_head_meta(qc_sizes_v, self.cp_group, idx_list, num_list, src_num_list)
+            kc_sizes_b = _redistribute_head_meta(kc_sizes_v, self.cp_group, idx_list, num_list, src_num_list)
+            if is_ear:
+                qcent_b = _redistribute_head_meta(qcentroids_v, self.cp_group, idx_list, num_list, src_num_list)
+                kcent_b = _redistribute_head_meta(kcentroids_v, self.cp_group, idx_list, num_list, src_num_list)
 
         H_b = q_b.shape[1]  # balanced local head count
         # labels must match kmeans_step_fn's expected flat layout [B*H_b, S]
         qlabels_b_flat = qlabels_b.reshape(B * H_b, S).contiguous()
         klabels_b_flat = klabels_b.reshape(B * H_b, S).contiguous()
-
-        if is_ear:
-            # EAR needs centroids too; redistribute them for estimate_map.
-            qcent_b = _redistribute_head_meta(qcentroids_v, self.cp_group, idx_list, num_list, src_num_list)
-            kcent_b = _redistribute_head_meta(kcentroids_v, self.cp_group, idx_list, num_list, src_num_list)
 
         if query.is_cuda:
             torch.cuda.synchronize()
@@ -692,9 +875,20 @@ class SparseUlyssesV2Attention:
             print("[SU-v2] no timing records.")
             return
         comps = [r['compute_ms'] for r in recs]
+        a2a1s = [r['a2a1_ms'] for r in recs]
+        a2a2s = [r['a2a2_ms'] for r in recs]
+        revs  = [r['a2a_rev_ms'] for r in recs]
+        totals = [r['total_ms'] for r in recs]
+        kms = [r['kmeans_ms'] for r in recs]
         print(f"\n{'='*60}")
-        print(f"[Sparse-Ulysses-V2] Timing Summary  (steps={len(recs)})")
-        print(f"  compute: mean={np.mean(comps):.2f}ms max={np.max(comps):.2f}ms min={np.min(comps):.2f}ms")
+        print(f"[Sparse-Ulysses-V2] Timing Summary  (records={len(recs)})")
+        print(f"  {'':>10} {'mean':>8} {'max':>8} {'min':>8}")
+        print(f"  {'a2a1':>10} {np.mean(a2a1s):8.2f} {np.max(a2a1s):8.2f} {np.min(a2a1s):8.2f}  ms")
+        print(f"  {'kmeans':>10} {np.mean(kms):8.2f} {np.max(kms):8.2f} {np.min(kms):8.2f}  ms")
+        print(f"  {'a2a2':>10} {np.mean(a2a2s):8.2f} {np.max(a2a2s):8.2f} {np.min(a2a2s):8.2f}  ms")
+        print(f"  {'compute':>10} {np.mean(comps):8.2f} {np.max(comps):8.2f} {np.min(comps):8.2f}  ms")
+        print(f"  {'rev':>10} {np.mean(revs):8.2f} {np.max(revs):8.2f} {np.min(revs):8.2f}  ms")
+        print(f"  {'total':>10} {np.mean(totals):8.2f} {np.max(totals):8.2f} {np.min(totals):8.2f}  ms")
         loads = self.get_balanced_loads()
         if loads:
             print(f"\n  Last step (#{loads['step']}) per-rank compute:")
