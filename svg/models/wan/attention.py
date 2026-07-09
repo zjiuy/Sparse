@@ -305,7 +305,7 @@ class WanAttn_SVGAttn_Processor2_0:
 
         if self.layer_idx < self.first_layers_fp:
             full_attention_flag = True
-        if timestep[0] > self.first_times_fp:
+        if (timestep.item() if hasattr(timestep, 'item') else timestep) > self.first_times_fp:
             full_attention_flag = True
 
         if full_attention_flag:
@@ -694,7 +694,7 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
 
         if self.layer_idx < self.first_layers_fp:
             full_attention_flag = True
-        if timestep[0] > self.first_times_fp:
+        if (timestep.item() if hasattr(timestep, 'item') else timestep) > self.first_times_fp:
             full_attention_flag = True
 
         # ── Full attention: identical for V2 and non-V2 ────────────
@@ -740,7 +740,7 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
 
                 avg_density = densities.mean().item()
                 log_entry = {
-                    "timestep": timestep[0].item(),
+                    "timestep": timestep.item() if hasattr(timestep, 'item') else timestep,
                     "layer": self.layer_idx,
                     "avg_density": avg_density,
                     "density": densities.tolist(),
@@ -863,7 +863,7 @@ class WanAttn_EARAttn_Processor(WanAttn_SAPAttn_Processor):
 
         if self.layer_idx < self.first_layers_fp:
             full_attention_flag = True
-        if timestep[0] > self.first_times_fp:
+        if (timestep.item() if hasattr(timestep, 'item') else timestep) > self.first_times_fp:
             full_attention_flag = True
 
         # ── Full attention: identical for V2 and non-V2 ────────────
@@ -910,7 +910,7 @@ class WanAttn_EARAttn_Processor(WanAttn_SAPAttn_Processor):
 
         if self.logging_file is not None:
             log_entry = {
-                "timestep": timestep[0].item(),
+                "timestep": timestep.item() if hasattr(timestep, 'item') else timestep,
                 "layer": self.layer_idx,
                 "avg_density": density_calculation(estimate_map, qc_sz_s, kc_sz_s).mean().item(),
             }
