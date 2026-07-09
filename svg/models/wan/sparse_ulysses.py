@@ -336,10 +336,9 @@ def _exchange_centroids(
     """
     Exchange K-Means centroids when heads move between GPUs after re-allocation.
 
-    Uses batched P2P send/recv. Only centroids are exchanged (not labels or
-    dynamic_map — those are recomputed locally after centroid exchange).
-
-    Returns updated (q_centroids, k_centroids) for the new head assignment.
+    Uses all_gather (not P2P) for reliability across PyTorch/NCCL versions.
+    Centroids are small ([1, qc/kc, D] per head, ~KB) so the bandwidth waste of
+    broadcasting all centroids is negligible compared to the QKV all-to-all.
     """
     P = dist.get_world_size(cp_group)
     rank = dist.get_rank(cp_group)
@@ -347,91 +346,53 @@ def _exchange_centroids(
 
     old_set = set(old_head_ids)
     new_set = set(new_head_ids)
-    heads_to_send = old_set - new_set
-    heads_to_recv = new_set - old_set
 
-    if not heads_to_send and not heads_to_recv:
+    if set(new_head_ids) == set(old_head_ids):
         return q_centroids, k_centroids
 
-    # Find which rank needs each of my outgoing heads
-    # All ranks agree on: rank r has heads [r*heads_per_rank, (r+1)*heads_per_rank] (old uniform)
-    # and new assignment from idx_list/num_list
-    # We discover this via all-to-all of head requests
-
-    # Gather new_head_ids from all ranks to build routing table
-    my_new_t = torch.tensor(sorted(new_head_ids), dtype=torch.long, device=device)
-    max_new_len_t = torch.tensor([my_new_t.numel()], device=device)
-    max_lens = [torch.zeros_like(max_new_len_t) for _ in range(P)]
-    dist.all_gather(max_lens, max_new_len_t, group=cp_group)
-    max_len = int(torch.stack(max_lens).max().item())
-
-    pad = torch.full((max_len,), -1, dtype=torch.long, device=device)
-    pad[:my_new_t.numel()] = my_new_t
-    all_new = [torch.zeros_like(pad) for _ in range(P)]
-    dist.all_gather(all_new, pad, group=cp_group)
-
-    rank_new_sets = {}
-    for r in range(P):
-        rank_new_sets[r] = set(all_new[r][all_new[r] >= 0].tolist())
-
-    # Figure out dest for each outgoing head
-    head_to_dest = {}
-    for h in heads_to_send:
-        for r in range(P):
-            if h in rank_new_sets[r]:
-                head_to_dest[h] = r
-                break
-
-    # Figure out src for each incoming head
-    head_to_src = {}
-    for h in heads_to_recv:
-        head_to_src[h] = h // (len(old_head_ids))  # uniform layout
-
-    # Build P2P ops: post receives FIRST, then sends (standard pattern).
-    # Use individual irecv/isend instead of batch_isend_irecv for compatibility
-    # across PyTorch versions.
-    reqs = []
-    new_q = {}
-    new_k = {}
-    recv_buffers = []
-
-    # --- Receives first ---
     ref_q = next(iter(q_centroids.values()))
     ref_k = next(iter(k_centroids.values()))
-    for h, src in head_to_src.items():
-        buf_q = torch.empty_like(ref_q)
-        buf_k = torch.empty_like(ref_k)
-        recv_buffers.append((buf_q, buf_k, h))
-        reqs.append(dist.irecv(buf_q, src=src, tag=h, group=cp_group))
-        reqs.append(dist.irecv(buf_k, src=src, tag=h + 10000, group=cp_group))
 
-    # --- Sends second ---
-    for h, dest in head_to_dest.items():
-        qc = q_centroids[h].contiguous()
-        kc = k_centroids[h].contiguous()
-        reqs.append(dist.isend(qc, dst=dest, tag=h, group=cp_group))
-        reqs.append(dist.isend(kc, dst=dest, tag=h + 10000, group=cp_group))
+    # --- Pack local centroids (sorted by head id for determinism) ---
+    sorted_old = sorted(old_head_ids)
+    q_local = torch.cat([q_centroids[h] for h in sorted_old], dim=0)   # [H_loc, qc, D]
+    k_local = torch.cat([k_centroids[h] for h in sorted_old], dim=0)   # [H_loc, kc, D]
+    ids_t = torch.tensor(sorted_old, dtype=torch.long, device=device)   # [H_loc]
 
-    # Wait for all
-    for req in reqs:
-        req.wait()
+    # --- Pad to max local head count across ranks, then all_gather ---
+    max_len_t = torch.tensor([ids_t.numel()], device=device)
+    max_len_list = [torch.zeros_like(max_len_t) for _ in range(P)]
+    dist.all_gather(max_len_list, max_len_t, group=cp_group)
+    max_len = int(torch.stack(max_len_list).max().item())
 
-    # Build new centroid dicts
-    # Keep centroids for heads that stay
-    for h in new_set & old_set:
-        new_q[h] = q_centroids[h]
-        new_k[h] = k_centroids[h]
-    # Add received centroids
-    for buf_q, buf_k, h in recv_buffers:
-        new_q[h] = buf_q
-        new_k[h] = buf_k
+    def pad(t, fill_val=0):
+        out = torch.zeros(max_len, *t.shape[1:], dtype=t.dtype, device=device)
+        out[:t.shape[0]] = t
+        return out
 
-    # Drop sent heads
-    for h in heads_to_send:
-        if h in q_centroids:
-            del q_centroids[h]
-        if h in k_centroids:
-            del k_centroids[h]
+    pad_ids = torch.full((max_len,), -1, dtype=torch.long, device=device)
+    pad_ids[:ids_t.numel()] = ids_t
+
+    all_ids = [torch.zeros_like(pad_ids) for _ in range(P)]
+    all_q   = [torch.zeros_like(pad(q_local)) for _ in range(P)]
+    all_k   = [torch.zeros_like(pad(k_local)) for _ in range(P)]
+
+    dist.all_gather(all_ids, pad_ids, group=cp_group)
+    dist.all_gather(all_q, pad(q_local), group=cp_group)
+    dist.all_gather(all_k, pad(k_local), group=cp_group)
+
+    # --- Rebuild global centroid map ---
+    global_q: Dict[int, torch.Tensor] = {}
+    global_k: Dict[int, torch.Tensor] = {}
+    for src_r in range(P):
+        for i, h in enumerate(all_ids[src_r].tolist()):
+            if h >= 0:
+                global_q[h] = all_q[src_r][i:i + 1]   # [1, qc, D]
+                global_k[h] = all_k[src_r][i:i + 1]   # [1, kc, D]
+
+    # --- Build new dicts for this rank's new heads ---
+    new_q = {h: global_q[h].clone() for h in new_head_ids}
+    new_k = {h: global_k[h].clone() for h in new_head_ids}
 
     return new_q, new_k
 

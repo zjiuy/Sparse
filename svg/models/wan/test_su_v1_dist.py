@@ -114,7 +114,8 @@ def test_centroid_exchange(rank, P, device):
     Creates per-head centroid dicts on each rank, simulates a head reallocation
     (some heads move), and verifies:
       - Each rank ends up with centroids for exactly its new head set.
-      - Centroids for heads that did NOT move are kept as the same object (no copy).
+      - Staying-head centroid values match original (all_gather + clone path).
+      - Moved-head centroid values match the source rank's originals.
     """
     qc, kc, D = 5, 10, 16
     H = P * 3
@@ -147,13 +148,13 @@ def test_centroid_exchange(rank, P, device):
     assert set(new_k.keys()) == set(new_ids), \
         f"K centroid keys mismatch: got {set(new_k.keys())}, expected {set(new_ids)}"
 
-    # Verify: for heads that stayed, centroids are the SAME objects (not recreated)
+    # Verify: for heads that stayed, centroid values match (all_gather clones)
     staying = set(old_ids) & set(new_ids)
     for h in staying:
-        assert new_q[h] is q_centroids[h], \
-            f"Head {h} Q centroid was unnecessarily recreated (stayed on same rank)"
-        assert new_k[h] is k_centroids[h], \
-            f"Head {h} K centroid was unnecessarily recreated (stayed on same rank)"
+        assert torch.equal(new_q[h], q_centroids[h]), \
+            f"Head {h} Q centroid value changed after exchange"
+        assert torch.equal(new_k[h], k_centroids[h]), \
+            f"Head {h} K centroid value changed after exchange"
 
     moving = set(new_ids) - staying
     print(f"[rank {rank}] centroid_exchange: staying={sorted(staying)} "
