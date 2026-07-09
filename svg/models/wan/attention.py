@@ -523,12 +523,13 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
                         f"su={su is not None}, step={su.step_count if su else 'N/A'}")
 
         # --- Adapter: K-Means step ---
-        # Track whether centroids have been initialized (per-processor state)
-        _su_centroids_initialized = False
-
         def kmeans_adapter(q_full, k_full, layer_idx, init_centroids=None):
-            """Bridge to batch_kmeans_Euclid with centroid caching."""
-            nonlocal _su_centroids_initialized
+            """Bridge to batch_kmeans_Euclid with centroid caching.
+
+            When init_centroids is provided (cached from a previous step),
+            use kmeans_iter_step (few iterations, warm start).  Otherwise
+            cold-start with kmeans_iter_init.  Matches V2's logic.
+            """
             cfg, H_loc, S, dim = q_full.shape
 
             init_qc_kw = None
@@ -539,26 +540,22 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
                     init_qc_kw = init_qc_kw.reshape(cfg * H_loc, self.num_q_centroids, dim)
                 if init_kc_kw is not None:
                     init_kc_kw = init_kc_kw.reshape(cfg * H_loc, self.num_k_centroids, dim)
-
-            # Use kmeans_iter_init for the very first call (cold start),
-            # kmeans_iter_step for subsequent calls (warm start from centroids).
-            num_iters = self.kmeans_iter_init if not _su_centroids_initialized else self.kmeans_iter_step
+                n_iters = self.kmeans_iter_step  # warm start
+            else:
+                n_iters = self.kmeans_iter_init  # cold start
 
             qlabels, qcentroids, qcluster_sizes, qiter = batch_kmeans_Euclid(
                 q_full.view(cfg * H_loc, S, dim),
                 n_clusters=self.num_q_centroids,
-                max_iters=num_iters,
+                max_iters=n_iters,
                 init_centroids=init_qc_kw,
             )
             klabels, kcentroids, kcluster_sizes, kiter = batch_kmeans_Euclid(
                 k_full.view(cfg * H_loc, S, dim),
                 n_clusters=self.num_k_centroids,
-                max_iters=num_iters,
+                max_iters=n_iters,
                 init_centroids=init_kc_kw,
             )
-
-            if not _su_centroids_initialized and num_iters > 0:
-                _su_centroids_initialized = True
 
             return qlabels, qcentroids, qcluster_sizes, qiter, \
                    klabels, kcentroids, kcluster_sizes, kiter
