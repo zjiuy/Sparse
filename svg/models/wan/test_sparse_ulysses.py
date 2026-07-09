@@ -19,7 +19,9 @@ def test_solve_optimal_head_allocation():
     print("Testing solve_optimal_head_allocation...")
 
     # Test 1: Uniform burden → should distribute evenly
-    burden = [1.0] * 12
+    # Use values > 1 to bypass sparsity auto-detection (values in [0,1] are
+    # treated as sparsity and converted to burden = 1 - sparsity).
+    burden = [5.0] * 12
     idx, num = solve_optimal_head_allocation(burden, 4)
     assert sum(num) == 12, f"Total heads mismatch: {sum(num)}"
     assert all(n == 3 for n in num), f"Uniform burden should give uniform allocation, got {num}"
