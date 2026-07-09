@@ -150,15 +150,18 @@ def _uniform_a2a_seq_to_head(
     x_t = x_r.permute(1, 0, 2, 3, 4).contiguous()
 
     send_size = B * heads_per_rank * S_local * D
-    output = torch.empty_like(x_t)
 
     if P > 1:
+        # Flatten to 1-D: all_to_all_single requires 1D tensors with split sizes.
+        input_flat = x_t.reshape(-1)
+        output_flat = torch.empty_like(input_flat)
         dist.all_to_all_single(
-            output, x_t,
+            output_flat, input_flat,
             output_split_sizes=[send_size] * P,
             input_split_sizes=[send_size] * P,
             group=cp_group,
         )
+        output = output_flat.reshape(P, B, heads_per_rank, S_local, D)
     else:
         output = x_t
 
@@ -187,15 +190,18 @@ def _uniform_a2a_head_to_seq(
     x_t = x_r.permute(2, 0, 1, 3, 4).contiguous()
 
     send_size = B * heads_per_rank * S_local * D
-    output = torch.empty_like(x_t)
 
     if P > 1:
+        # Flatten to 1-D: all_to_all_single requires 1D tensors with split sizes.
+        input_flat = x_t.reshape(-1)
+        output_flat = torch.empty_like(input_flat)
         dist.all_to_all_single(
-            output, x_t,
+            output_flat, input_flat,
             output_split_sizes=[send_size] * P,
             input_split_sizes=[send_size] * P,
             group=cp_group,
         )
+        output = output_flat.reshape(P, B, heads_per_rank, S_local, D)
     else:
         output = x_t
 
