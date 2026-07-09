@@ -681,6 +681,7 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
         cfg, num_heads, seq_len, dim = query.size()
 
         _use_v2 = getattr(self, 'use_sparse_ulysses_v2', False) and self.sparse_ulysses_v2 is not None
+        _use_su = (not _use_v2) and getattr(self, 'use_sparse_ulysses', False) and self.sparse_ulysses is not None
 
         context_length, num_frame, frame_size = self.context_length, self.num_frame, self.frame_size
 
@@ -698,7 +699,7 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
 
         # ── Full attention: identical for V2 and non-V2 ────────────
         if full_attention_flag:
-            if (not _use_v2) and self.zero_step_kmeans_init:
+            if (not _use_v2) and (not _use_su) and self.zero_step_kmeans_init:
                 video_length = self.num_frame * self.frame_size
                 query_video = query[:, :, :video_length, :].contiguous()
                 key_video = key[:, :, :video_length, :].contiguous()
@@ -711,6 +712,11 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
         # V2: in-step two-phase rebalanced sparse Ulysses
         if _use_v2:
             result, _ = self._sparse_ulysses_v2_attention(query, key, value, timestep, is_ear=False)
+            return result.reshape(cfg, num_heads, seq_len, dim)
+
+        # V1: cross-step cached sparse Ulysses
+        if _use_su:
+            result, timing = self._sparse_ulysses_sap_attention(query, key, value, timestep)
             return result.reshape(cfg, num_heads, seq_len, dim)
 
         # Original SAP (single-GPU) sparse path
