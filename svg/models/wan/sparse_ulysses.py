@@ -387,36 +387,34 @@ def _exchange_centroids(
     for h in heads_to_recv:
         head_to_src[h] = h // (len(old_head_ids))  # uniform layout
 
-    # Build P2P ops
-    ops = []
-    send_buffers = []
-    recv_buffers = []
-
-    # --- Sends ---
-    for h, dest in head_to_dest.items():
-        qc = q_centroids[h].contiguous()
-        kc = k_centroids[h].contiguous()
-        send_buffers.append((qc, kc))
-        ops.append(dist.P2POp(dist.isend, qc, dest, tag=h, group=cp_group))
-        ops.append(dist.P2POp(dist.isend, kc, dest, tag=h + 10000, group=cp_group))
-
-    # --- Receives ---
+    # Build P2P ops: post receives FIRST, then sends (standard pattern).
+    # Use individual irecv/isend instead of batch_isend_irecv for compatibility
+    # across PyTorch versions.
+    reqs = []
     new_q = {}
     new_k = {}
+    recv_buffers = []
+
+    # --- Receives first ---
+    ref_q = next(iter(q_centroids.values()))
+    ref_k = next(iter(k_centroids.values()))
     for h, src in head_to_src.items():
-        # Infer shapes from existing centroids (all heads have same shape)
-        ref_q = next(iter(q_centroids.values()))
-        ref_k = next(iter(k_centroids.values()))
         buf_q = torch.empty_like(ref_q)
         buf_k = torch.empty_like(ref_k)
         recv_buffers.append((buf_q, buf_k, h))
-        ops.append(dist.P2POp(dist.irecv, buf_q, src, tag=h, group=cp_group))
-        ops.append(dist.P2POp(dist.irecv, buf_k, src, tag=h + 10000, group=cp_group))
+        reqs.append(dist.irecv(buf_q, src=src, tag=h, group=cp_group))
+        reqs.append(dist.irecv(buf_k, src=src, tag=h + 10000, group=cp_group))
 
-    if ops:
-        reqs = dist.batch_isend_irecv(ops)
-        for req in reqs:
-            req.wait()
+    # --- Sends second ---
+    for h, dest in head_to_dest.items():
+        qc = q_centroids[h].contiguous()
+        kc = k_centroids[h].contiguous()
+        reqs.append(dist.isend(qc, dst=dest, tag=h, group=cp_group))
+        reqs.append(dist.isend(kc, dst=dest, tag=h + 10000, group=cp_group))
+
+    # Wait for all
+    for req in reqs:
+        req.wait()
 
     # Build new centroid dicts
     # Keep centroids for heads that stay
