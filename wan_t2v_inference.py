@@ -345,8 +345,13 @@ if __name__ == "__main__":
     # Sparse Ulysses timing summary
     #########################################################
     if args.sparse_ulysses:
-        from svg.models.wan.attention import WanAttn_SAPAttn_Processor
-        su = WanAttn_SAPAttn_Processor.sparse_ulysses
+        su = None
+        for block in pipe.transformer.blocks:
+            if hasattr(block, 'attn1') and hasattr(block.attn1, 'processor'):
+                proc = block.attn1.processor
+                if getattr(proc, 'sparse_ulysses', None) is not None:
+                    su = proc.sparse_ulysses
+                    break
         if su is not None:
             su.print_summary()
             balanced_loads = su.get_balanced_loads()
