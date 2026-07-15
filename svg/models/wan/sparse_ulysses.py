@@ -406,20 +406,39 @@ def compute_per_head_burden(
     dynamic_map: torch.Tensor,       # [B, H_local, qc, kc]
     q_cluster_sizes: torch.Tensor,   # [B, H_local, qc]
     k_cluster_sizes: torch.Tensor,   # [B, H_local, kc]
-) -> Tuple[torch.Tensor, torch.Tensor]:
+    return_tile_burden: bool = False,
+    Br: int = 64,
+    Bc: int = 128,
+):
     """
     Compute per-head burden from K-Means results.
 
     Returns:
         density:       [H_local]  token-weighted density (0~1, lower = sparser)
-        active_blocks: [H_local]  number of selected Q×K blocks
+        active_blocks: [H_local]  number of selected QxK blocks (unweighted)
+        tile_burden:   [H_local]  (only if return_tile_burden=True)
+                       sum of ceil(qc_sz/Br)*ceil(kc_sz/Bc) over active blocks.
+                       Directly proportional to Tensor Core tile count.
+
+    Br, Bc: FA2 kernel Q-tile and KV-tile sizes (default 64, 128 for Ampere).
     """
+    import math
+
     clustered_block_size = q_cluster_sizes[:, :, :, None] * k_cluster_sizes[:, :, None, :]
     masked_block_size = clustered_block_size * dynamic_map.float()
     density = masked_block_size.sum(dim=(2, 3)) / clustered_block_size.sum(dim=(2, 3)).clamp(min=1)
     density = density.mean(dim=0)  # [H_local]
 
     active_blocks = dynamic_map.sum(dim=(2, 3)).float().mean(dim=0)  # [H_local]
+
+    if return_tile_burden:
+        # Tile-adjusted burden: ceil(qc_sz/Br) * ceil(kc_sz/Bc) per active block.
+        q_tiles = (q_cluster_sizes.float() + Br - 1) // Br   # ceil division
+        k_tiles = (k_cluster_sizes.float() + Bc - 1) // Bc   # ceil division
+        tile_cost = q_tiles[:, :, :, None] * k_tiles[:, :, None, :]
+        tile_burden = (tile_cost * dynamic_map.float()).sum(dim=(2, 3)).mean(dim=0)
+        return density, active_blocks, tile_burden
+
     return density, active_blocks
 
 
@@ -494,6 +513,8 @@ class SparseUlyssesSAPAttention:
         warmup_steps: int = 5,
         alloc_recompute_interval: int = 50,
         alloc_metric: str = "active_blocks",
+        tile_br: int = 64,
+        tile_bc: int = 128,
     ):
         self.cp_group = cp_group
         self.world_size = dist.get_world_size(cp_group) if cp_group is not None else 1
@@ -509,6 +530,8 @@ class SparseUlyssesSAPAttention:
         self.warmup_steps = warmup_steps
         self.alloc_recompute_interval = alloc_recompute_interval
         self.alloc_metric = alloc_metric
+        self.tile_br = tile_br
+        self.tile_bc = tile_bc
 
         # State
         self.step_count = 0
@@ -521,6 +544,15 @@ class SparseUlyssesSAPAttention:
 
         # Timing records
         self.timing_records: List[Dict] = []
+
+        # ── Per-iteration attention kernel profiling ──
+        # Accumulates block-sparse attention compute time across layers
+        # within one diffusion timestep, then prints per-rank comparison.
+        self.profile_attn_kernel: bool = True
+        self._iter_attn_ms: float = 0.0   # accumulated attn kernel time for current iter
+        self._last_ts_val = None          # detect timestep changes (iteration boundary)
+        self._iter_idx: int = -1          # current iteration index
+        self._all_iter_records: List[Dict] = []  # per-iteration per-rank timing
 
     # ------------------------------------------------------------------
     # Main forward entry point
@@ -671,13 +703,15 @@ class SparseUlyssesSAPAttention:
         # ================================================================
         # Phase 4: Per-head stats & allocation
         # ================================================================
-        local_density, local_active_blocks = compute_per_head_burden(
-            dynamic_map, qc_sizes_v, kc_sizes_v
+        local_density, local_active_blocks, local_tile_burden = compute_per_head_burden(
+            dynamic_map, qc_sizes_v, kc_sizes_v,
+            return_tile_burden=True, Br=self.tile_br, Bc=self.tile_bc,
         )
         local_ids_t = torch.tensor(new_local_ids, device=query.device)
 
         global_density = all_gather_head_stats(local_density, local_ids_t, H, self.cp_group)
         global_blocks = all_gather_head_stats(local_active_blocks, local_ids_t, H, self.cp_group)
+        global_tile = all_gather_head_stats(local_tile_burden, local_ids_t, H, self.cp_group)
 
         # Decide if we should (re)compute allocation
         need_alloc = False
@@ -690,13 +724,16 @@ class SparseUlyssesSAPAttention:
         if need_alloc:
             burden_sp = (1.0 - global_density.float()).tolist()
             burden_blk = global_blocks.float().tolist()
+            burden_tile = global_tile.float().tolist()
 
             alloc_sp, num_sp = solve_optimal_head_allocation(burden_sp, P)
             alloc_blk, num_blk = solve_optimal_head_allocation(burden_blk, P)
+            alloc_tile, num_tile = solve_optimal_head_allocation(burden_tile, P)
 
-            # Evaluate both allocations
-            sp_loads = self._eval_loads(alloc_sp, num_sp, burden_blk)
-            blk_loads = self._eval_loads(alloc_blk, num_blk, burden_blk)
+            # Evaluate all three allocations using tile_burden as ground truth.
+            sp_loads = self._eval_loads(alloc_sp, num_sp, burden_tile)
+            blk_loads = self._eval_loads(alloc_blk, num_blk, burden_tile)
+            tile_loads = self._eval_loads(alloc_tile, num_tile, burden_tile)
 
             if self.rank == 0:
                 sp_imb = max(sp_loads) / (min(sp_loads) + 1e-8)
@@ -705,16 +742,22 @@ class SparseUlyssesSAPAttention:
                 print(f"[Sparse-Ulysses] Step {self.step_count} Layer {layer_idx}")
                 print(f"  Per-head density:    {[f'{d:.4f}' for d in global_density.tolist()]}")
                 print(f"  Per-head blocks:     {[f'{b:.0f}' for b in global_blocks.tolist()]}")
-                print(f"  --- Allocation Comparison ---")
-                print(f"  Sparsity-based:  loads={[f'{x:.1f}' for x in sp_loads]} "
+                print(f"  Per-head tile_burden: {[f'{t:.1f}' for t in global_tile.tolist()]}")
+                print(f"  --- Allocation Comparison (evaluated by tile_burden) ---")
+                print(f"  Sparsity-based: loads={[f'{x:.1f}' for x in sp_loads]} "
                       f"imbalance={sp_imb:.3f}x  num_list={num_sp}")
-                print(f"  Block-based:     loads={[f'{x:.1f}' for x in blk_loads]} "
+                print(f"  Block-based:    loads={[f'{x:.1f}' for x in blk_loads]} "
                       f"imbalance={blk_imb:.3f}x  num_list={num_blk}")
-                print(f"  Chosen: {self.alloc_metric} → num_list={num_blk if self.alloc_metric == 'active_blocks' else num_sp}")
+                print(f"  Tile-adjusted:  loads={[f'{x:.1f}' for x in tile_loads]} "
+                      f"imbalance={tile_imb:.3f}x  num_list={num_tile}")
+                chosen = num_tile if self.alloc_metric == 'tile_adjusted' else (num_blk if self.alloc_metric == 'active_blocks' else num_sp)
+                print(f"  Chosen: {self.alloc_metric} -> num_list={chosen}")
                 print(f"{'='*60}\n")
 
             if self.alloc_metric == "sparsity":
                 self.cached_allocation = (alloc_sp, num_sp)
+            elif self.alloc_metric == "tile_adjusted":
+                self.cached_allocation = (alloc_tile, num_tile)
             else:
                 self.cached_allocation = (alloc_blk, num_blk)
 
@@ -741,6 +784,9 @@ class SparseUlyssesSAPAttention:
 
         torch.cuda.synchronize()
         compute_ms = (time.time() - t2) * 1000.0
+
+        # ── Per-iteration profiling: accumulate attn kernel time ──
+        self._iter_attn_ms += compute_ms
 
         # ================================================================
         # Phase 6: Inverse Permute
@@ -793,11 +839,74 @@ class SparseUlyssesSAPAttention:
         self.step_count += 1
         self.old_local_head_ids = new_local_ids
 
+        # ── Per-iteration profiling: detect timestep boundary ──
+        ts_val = float(timestep.item() if hasattr(timestep, 'item') else timestep)
+        if self._last_ts_val is not None and ts_val != self._last_ts_val:
+            self._finish_iteration()
+        self._last_ts_val = ts_val
+
         # Ensure output is on the same device as the input query
         if output.device != query.device:
             output = output.to(query.device)
 
         return output, timing
+
+    # ------------------------------------------------------------------
+    # Per-iteration profiling
+    # ------------------------------------------------------------------
+
+    def _finish_iteration(self):
+        """All-gather per-rank attention kernel timing and print comparison."""
+        self._iter_idx += 1
+        P = self.world_size
+        saved_ms = self._iter_attn_ms
+
+        if P <= 1:
+            record = {
+                'iter': self._iter_idx,
+                'rank_times': [saved_ms],
+                'total_ms': saved_ms,
+                'max_ms': saved_ms,
+                'min_ms': saved_ms,
+                'imbalance': 1.0,
+            }
+            self._all_iter_records.append(record)
+            print(f"[Iter {self._iter_idx:3d}] Attn kernel: {saved_ms:.2f} ms (single GPU)")
+            self._iter_attn_ms = 0.0
+            return
+
+        device = torch.device(f'cuda:{self.rank}')
+        local_t = torch.tensor([saved_ms], device=device, dtype=torch.float32)
+        all_t = [torch.zeros(1, device=device, dtype=torch.float32) for _ in range(P)]
+        dist.all_gather(all_t, local_t, group=self.cp_group)
+
+        times = [t.item() for t in all_t]
+        total_ms = sum(times)
+        max_t = max(times)
+        min_t = min(times)
+        imb = max_t / (min_t + 1e-8)
+
+        record = {
+            'iter': self._iter_idx,
+            'rank_times': times,
+            'total_ms': total_ms,
+            'max_ms': max_t,
+            'min_ms': min_t,
+            'imbalance': imb,
+        }
+        self._all_iter_records.append(record)
+
+        if self.rank == 0:
+            print(f"\n{'='*65}")
+            print(f"[Iter {self._iter_idx:3d}] Attention Kernel Timing (sparse compute)")
+            for r, t in enumerate(times):
+                bar = '█' * int(t / max_t * 40) if max_t > 0 else ''
+                print(f"  Rank {r}: {t:8.2f} ms  {bar}")
+            print(f"  Total:     {total_ms:8.2f} ms")
+            print(f"  Imbalance: {imb:.3f}x  (max/min)")
+            print(f"{'='*65}")
+
+        self._iter_attn_ms = 0.0  # reset for next iteration
 
     # ------------------------------------------------------------------
     # Helpers
@@ -844,6 +953,11 @@ class SparseUlyssesSAPAttention:
     def print_summary(self):
         """Print timing summary across all steps."""
         import numpy as np
+
+        # ── Finalize last iteration (not yet printed) ──
+        if self._iter_attn_ms > 0 and self._last_ts_val is not None:
+            self._finish_iteration()
+
         uniform = [r for r in self.timing_records if r['mode'] == 'uniform']
         balanced = [r for r in self.timing_records if r['mode'] == 'balanced']
 
@@ -867,6 +981,50 @@ class SparseUlyssesSAPAttention:
                 bar = '█' * int(t / loads['max_ms'] * 40)
                 print(f"    Rank {r}: {t:8.2f}ms {bar}")
             print(f"  Imbalance: {loads['imbalance_ratio']:.3f}x  std: {loads['std_ms']:.2f}ms")
+
+        # ── Per-iteration attention kernel summary ──
+        if self._all_iter_records:
+            recs = self._all_iter_records
+            imb_vals = [r['imbalance'] for r in recs]
+            total_vals = [r['total_ms'] for r in recs]
+            rank0_vals = [r['rank_times'][0] for r in recs]
+            rank1_vals = [r['rank_times'][1] for r in recs if len(r['rank_times']) > 1]
+
+            print(f"\n  ── Per-Iteration Attention Kernel Summary ({len(recs)} iterations) ──")
+            print(f"  Total attn time / iter:  mean={np.mean(total_vals):.2f}ms  "
+                  f"min={np.min(total_vals):.2f}ms  max={np.max(total_vals):.2f}ms")
+            print(f"  Rank-0 attn / iter:      mean={np.mean(rank0_vals):.2f}ms  "
+                  f"min={np.min(rank0_vals):.2f}ms  max={np.max(rank0_vals):.2f}ms")
+            if rank1_vals:
+                print(f"  Rank-1 attn / iter:      mean={np.mean(rank1_vals):.2f}ms  "
+                      f"min={np.min(rank1_vals):.2f}ms  max={np.max(rank1_vals):.2f}ms")
+            print(f"  Imbalance ratio:         mean={np.mean(imb_vals):.3f}x  "
+                  f"min={np.min(imb_vals):.3f}x  max={np.max(imb_vals):.3f}x")
+
+            # Overall balance assessment
+            mean_imb = np.mean(imb_vals)
+            if mean_imb < 1.05:
+                status = "EXCELLENT — near-perfect load balance"
+            elif mean_imb < 1.15:
+                status = "GOOD — minor imbalance, within acceptable range"
+            elif mean_imb < 1.30:
+                status = "FAIR — moderate imbalance, load balancing helps"
+            else:
+                status = "POOR — significant imbalance, load balancing recommended"
+            print(f"  Assessment: {status}")
+
+            # Per-iteration table (first 10 + last 5)
+            print(f"\n  {'Iter':>5} | {'Rank0 ms':>10} {'Rank1 ms':>10} | {'Total ms':>10} | {'Imbalance':>10}")
+            print(f"  {'─'*5}─┼─{'─'*10}─{'─'*10}─┼─{'─'*10}─┼─{'─'*10}")
+            show_recs = recs[:10] + recs[-5:] if len(recs) > 15 else recs
+            skipped = len(recs) - 15 if len(recs) > 15 else 0
+            for rec in show_recs:
+                r0 = rec['rank_times'][0]
+                r1 = rec['rank_times'][1] if len(rec['rank_times']) > 1 else 0
+                print(f"  {rec['iter']:5d} | {r0:10.2f} {r1:10.2f} | {rec['total_ms']:10.2f} | {rec['imbalance']:10.3f}x")
+            if skipped > 0:
+                print(f"  {'':5}   ... {skipped} iterations omitted ...")
+
         print(f"{'='*60}\n")
 
 
@@ -885,6 +1043,8 @@ def create_sparse_ulysses_attention(
     min_kc_ratio: float = 0.0,
     warmup_steps: int = 5,
     alloc_metric: str = "active_blocks",
+    tile_br: int = 64,
+    tile_bc: int = 128,
 ) -> SparseUlyssesSAPAttention:
     """Factory for SparseUlyssesSAPAttention."""
     return SparseUlyssesSAPAttention(
@@ -897,4 +1057,6 @@ def create_sparse_ulysses_attention(
         min_kc_ratio=min_kc_ratio,
         warmup_steps=warmup_steps,
         alloc_metric=alloc_metric,
+        tile_br=tile_br,
+        tile_bc=tile_bc,
     )

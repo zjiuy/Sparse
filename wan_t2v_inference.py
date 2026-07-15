@@ -59,11 +59,56 @@ if __name__ == "__main__":
     # Sparse Ulysses (multi-GPU sequence parallelism with load balancing)
     parser.add_argument("--sparse_ulysses", action="store_true", help="Enable sparse Ulysses sequence parallelism (multi-GPU).")
     parser.add_argument("--sparse_ulysses_warmup_steps", type=int, default=5, help="Number of warmup steps with uniform A2A before balanced allocation.")
-    parser.add_argument("--sparse_ulysses_alloc_metric", type=str, default="active_blocks", choices=["sparsity", "active_blocks"], help="Metric for head allocation: sparsity (density-based) or active_blocks (block-count-based).")
+    parser.add_argument("--sparse_ulysses_alloc_metric", type=str, default="active_blocks", choices=["sparsity", "active_blocks", "tile_adjusted"], help="Metric for head allocation: sparsity (density-based), active_blocks (block-count-based), or tile_adjusted (Tensor-Core-tile-aware).")
 
     # Sparse Ulysses V2 (in-step two-phase head rebalancing; isolated path)
     parser.add_argument("--sparse_ulysses_v2", action="store_true", help="Enable sparse Ulysses V2 (in-step two-phase head rebalancing). Mutually exclusive with --sparse_ulysses.")
-    parser.add_argument("--su_v2_alloc_metric", type=str, default="active_blocks", choices=["sparsity", "active_blocks"], help="V2 head allocation metric.")
+    parser.add_argument("--su_v2_alloc_metric", type=str, default="active_blocks", choices=["sparsity", "active_blocks", "tile_adjusted"], help="V2 head allocation metric.")
+    parser.add_argument("--su_v2_tile_br", type=int, default=64, help="V2 tile-adjusted burden: FA2 Q-tile size (default 64).")
+    parser.add_argument("--su_v2_tile_bc", type=int, default=128, help="V2 tile-adjusted burden: FA2 KV-tile size (default 128).")
+
+    # Sparse Ulysses Standard (non-balanced baseline)
+    parser.add_argument("--sparse_ulysses_standard", action="store_true",
+                        help="Enable standard (non-balanced) sparse Ulysses for baseline comparison. "
+                             "Mutually exclusive with --sparse_ulysses and --sparse_ulysses_v2.")
+
+    # Sparse Ulysses V3 (four-mode unified: ulysses_standard/ulysses_balanced/ring/hybrid)
+    parser.add_argument("--sparse_ulysses_v3", action="store_true",
+                        help="Enable sparse Ulysses V3 (four-mode unified parallelism). "
+                             "Mutually exclusive with --sparse_ulysses, --sparse_ulysses_v2, and --sparse_ulysses_standard.")
+    parser.add_argument("--su_v3_mode", type=str, default="ulysses_balanced",
+                        choices=["ulysses_standard", "ulysses_balanced", "ring", "hybrid", "hybrid_balanced"],
+                        help="V3 mode: ulysses_standard (uniform A2A), ulysses_balanced (load-balanced A2A), "
+                             "ring (sequence-parallel ring attention), hybrid (Ulysses × Ring 2D mesh).")
+    parser.add_argument("--su_v3_ulysses_size", type=int, default=None,
+                        help="V3 Ulysses group size (for hybrid mode). ulysses_size × ring_size must equal world_size.")
+    parser.add_argument("--su_v3_ring_size", type=int, default=None,
+                        help="V3 Ring group size (for hybrid mode).")
+    parser.add_argument("--su_v3_attn_mode", type=str, default="block_sparse",
+                        choices=["block_sparse", "ring_full"],
+                        help="V3 attention mode: block_sparse (K-Means sparse, local) or ring_full (full ring attention).")
+    parser.add_argument("--su_v3_ring_method", type=str, default="p2p_seq",
+                        choices=["all_gather", "p2p_seq", "p2p_overlap",
+                                 "p2p_sparse", "p2p_overlap_sparse", "all_gather_sparse"],
+                        help="V3 ring attention variant (when attn_mode=ring_full): "
+                             "all_gather (dense, high memory), p2p_seq (dense, default), "
+                             "p2p_overlap (dense, CUDA-stream pipelining), "
+                             "p2p_sparse (K-Means sparse), p2p_overlap_sparse (sparse+overlap), "
+                             "all_gather_sparse (sparse all_gather).")
+    parser.add_argument("--su_v3_alloc_metric", type=str, default="active_blocks",
+                        choices=["sparsity", "active_blocks", "tile_adjusted"],
+                        help="V3 head allocation metric for ulysses_balanced mode.")
+    parser.add_argument("--su_v3_tile_br", type=int, default=64,
+                        help="V3 tile-adjusted burden: FA2 Q-tile size.")
+    parser.add_argument("--su_v3_tile_bc", type=int, default=128,
+                        help="V3 tile-adjusted burden: FA2 KV-tile size.")
+    parser.add_argument("--zero_step_kmeans_init", action="store_true",
+                        help="Warm-start K-Means centroids during dense (full-attention) steps "
+                             "so the first sparse step reuses cached centroids instead of cold-start.")
+    parser.add_argument("--su_v3_per_head_timing", action="store_true",
+                        help="Enable per-head attention timing during V3 Ulysses inference. "
+                             "Adds overhead: runs attention per-head AFTER the normal batched compute "
+                             "purely for profiling — does not affect output.")
 
     args = parser.parse_args()
 
@@ -73,6 +118,14 @@ if __name__ == "__main__":
         if os.path.isdir(local_path):
             logger.info(f"[local-model] Resolved {args.model_id} → {local_path}")
             args.model_id = local_path
+
+    # ── Bind to the correct GPU BEFORE any CUDA allocation ──────────
+    # torchrun sets LOCAL_RANK; if present, pin this process now so that
+    # pipe.to("cuda") targets the right device instead of defaulting to GPU 0.
+    _local_rank = os.environ.get("LOCAL_RANK")
+    if _local_rank is not None:
+        torch.cuda.set_device(int(_local_rank))
+        logger.info(f"[device] LOCAL_RANK={_local_rank} → cuda:{_local_rank}")
 
     seed_everything(args.seed)
 
@@ -165,6 +218,7 @@ if __name__ == "__main__":
             logging_file=args.logging_file,
             kmeans_iter_init=args.kmeans_iter_init,
             kmeans_iter_step=args.kmeans_iter_step,
+            zero_step_kmeans_init=args.zero_step_kmeans_init,
         )
     elif args.pattern == "EAR":
         replace_wan_attention(
@@ -182,13 +236,18 @@ if __name__ == "__main__":
             logging_file=args.logging_file,
             kmeans_iter_init=args.kmeans_iter_init,
             kmeans_iter_step=args.kmeans_iter_step,
+            zero_step_kmeans_init=args.zero_step_kmeans_init,
         )
 
     #########################################################
     # Sparse Ulysses initialization (multi-GPU)
     #########################################################
-    if args.sparse_ulysses and args.sparse_ulysses_v2:
-        raise ValueError("--sparse_ulysses and --sparse_ulysses_v2 are mutually exclusive.")
+    active_su = sum([args.sparse_ulysses, args.sparse_ulysses_v2, args.sparse_ulysses_standard, args.sparse_ulysses_v3])
+    if active_su > 1:
+        raise ValueError(
+            "--sparse_ulysses, --sparse_ulysses_v2, --sparse_ulysses_standard, and --sparse_ulysses_v3 "
+            "are mutually exclusive."
+        )
 
     if args.sparse_ulysses_v2:
         import torch.distributed as dist
@@ -232,7 +291,12 @@ if __name__ == "__main__":
             top_p=args.top_p_kmeans,
             min_kc_ratio=args.min_kc_ratio,
             alloc_metric=args.su_v2_alloc_metric,
+            tile_br=args.su_v2_tile_br,
+            tile_bc=args.su_v2_tile_bc,
         )
+
+        os.makedirs("logs", exist_ok=True)
+        su_v2.step_log_file = f"./logs/step_v2_rank{rank}.log"
 
         attached_count = 0
         for block in pipe.transformer.blocks:
@@ -249,6 +313,162 @@ if __name__ == "__main__":
         if str(pipe.device) != str(target_device):
             pipe.to(target_device)
             logger.info(f"[SU-v2] Moved pipeline to {target_device} (was {pipe.device})")
+
+    if args.sparse_ulysses_standard:
+        import torch.distributed as dist
+        from svg.models.wan.sparse_ulysses_standard import StandardUlyssesAttention
+
+        if not dist.is_initialized():
+            if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+                rank = int(os.environ["RANK"])
+                world_size = int(os.environ["WORLD_SIZE"])
+                local_rank = int(os.environ.get("LOCAL_RANK", rank)) % torch.cuda.device_count()
+                torch.cuda.set_device(local_rank)
+                dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+                logger.info(f"[SU-std] Initialized dist: rank={rank}/{world_size}, local_rank={local_rank}")
+            else:
+                raise RuntimeError(
+                    "Sparse Ulysses Standard requires torch.distributed. "
+                    "Launch with: torchrun --nproc_per_node=N wan_t2v_inference.py --sparse_ulysses_standard ..."
+                )
+        else:
+            rank = dist.get_rank()
+            local_rank = rank % torch.cuda.device_count()
+
+        cp_group = dist.group.WORLD
+        world_size = dist.get_world_size()
+        rank = dist.get_rank()
+        local_rank = rank % torch.cuda.device_count()
+
+        num_heads = config.num_attention_heads if hasattr(config, 'num_attention_heads') else config.num_heads
+        head_dim = config.attention_head_dim if hasattr(config, 'attention_head_dim') else config.dim // num_heads
+
+        if rank == 0:
+            logger.info(f"[SU-std] Initializing with {world_size} GPUs, {num_heads} heads "
+                        f"(standard non-balanced baseline)")
+
+        su_std = StandardUlyssesAttention(
+            cp_group=cp_group,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            num_q_centroids=args.num_q_centroids,
+            num_k_centroids=args.num_k_centroids,
+            top_p=args.top_p_kmeans,
+            min_kc_ratio=args.min_kc_ratio,
+        )
+
+        su_std.step_log_file = f"./logs/step_std_rank{rank}.log"
+
+        attached_count = 0
+        for block in pipe.transformer.blocks:
+            if hasattr(block, 'attn1') and hasattr(block.attn1, 'processor'):
+                proc = block.attn1.processor
+                if hasattr(proc, 'use_sparse_ulysses_standard'):
+                    proc.use_sparse_ulysses_standard = True
+                    proc.sparse_ulysses_standard = su_std
+                    proc.sparse_ulysses_standard_cp_group = cp_group
+                    attached_count += 1
+        logger.info(f"[SU-std] Attached to {attached_count} processor instances.")
+
+        target_device = torch.device(f"cuda:{local_rank}")
+        if str(pipe.device) != str(target_device):
+            pipe.to(target_device)
+            logger.info(f"[SU-std] Moved pipeline to {target_device} (was {pipe.device})")
+
+    if args.sparse_ulysses_v3:
+        import torch.distributed as dist
+        from svg.models.wan.sparse_ulysses_v3 import SparseUlyssesV3Attention
+
+        if not dist.is_initialized():
+            if "RANK" in os.environ and "WORLD_SIZE" in os.environ:
+                rank = int(os.environ["RANK"])
+                world_size = int(os.environ["WORLD_SIZE"])
+                local_rank = int(os.environ.get("LOCAL_RANK", rank)) % torch.cuda.device_count()
+                torch.cuda.set_device(local_rank)
+                dist.init_process_group(backend="nccl", rank=rank, world_size=world_size)
+                cp_group = dist.group.WORLD
+                logger.info(f"[SU-v3] Initialized dist: rank={rank}/{world_size}, local_rank={local_rank}")
+            else:
+                # Single-GPU mode: no torchrun, P=1 (all collectives are no-ops)
+                rank, world_size, local_rank = 0, 1, 0
+                cp_group = None
+                logger.info(f"[SU-v3] Single-GPU mode (P=1, no torchrun)")
+        else:
+            rank = dist.get_rank()
+            world_size = dist.get_world_size()
+            local_rank = rank % torch.cuda.device_count()
+            cp_group = dist.group.WORLD
+
+        num_heads = config.num_attention_heads if hasattr(config, 'num_attention_heads') else config.num_heads
+        head_dim = config.attention_head_dim if hasattr(config, 'attention_head_dim') else config.dim // num_heads
+
+        # Resolve hybrid topology
+        ulysses_size = args.su_v3_ulysses_size
+        ring_size = args.su_v3_ring_size
+        if args.su_v3_mode in ("hybrid", "hybrid_balanced"):
+            if ulysses_size is None and ring_size is None:
+                # Default: split evenly
+                import math
+                ulysses_size = int(math.sqrt(world_size))
+                while world_size % ulysses_size != 0:
+                    ulysses_size -= 1
+                ring_size = world_size // ulysses_size
+            elif ulysses_size is None:
+                ulysses_size = world_size // ring_size
+            elif ring_size is None:
+                ring_size = world_size // ulysses_size
+            if ulysses_size * ring_size != world_size:
+                raise ValueError(
+                    f"[SU-v3] Hybrid mode: ulysses_size({ulysses_size}) × ring_size({ring_size}) "
+                    f"≠ world_size({world_size})"
+                )
+
+        if rank == 0:
+            logger.info(f"[SU-v3] Initializing mode={args.su_v3_mode} with {world_size} GPUs, "
+                        f"{num_heads} heads, "
+                        f"ulysses_size={ulysses_size}, ring_size={ring_size}, "
+                        f"attn_mode={args.su_v3_attn_mode}, alloc_metric={args.su_v3_alloc_metric}")
+
+        su_v3 = SparseUlyssesV3Attention(
+            cp_group=cp_group,
+            num_heads=num_heads,
+            head_dim=head_dim,
+            mode=args.su_v3_mode,
+            ulysses_size=ulysses_size,
+            ring_size=ring_size,
+            num_q_centroids=args.num_q_centroids,
+            num_k_centroids=args.num_k_centroids,
+            top_p=args.top_p_kmeans,
+            min_kc_ratio=args.min_kc_ratio,
+            alloc_metric=args.su_v3_alloc_metric,
+            attention_mode=args.su_v3_attn_mode,
+            ring_method=args.su_v3_ring_method,
+            tile_br=args.su_v3_tile_br,
+            tile_bc=args.su_v3_tile_bc,
+            logging_file=args.logging_file,
+            per_head_timing=args.su_v3_per_head_timing,
+        )
+
+        attached_count = 0
+        for block in pipe.transformer.blocks:
+            if hasattr(block, 'attn1') and hasattr(block.attn1, 'processor'):
+                proc = block.attn1.processor
+                if hasattr(proc, 'use_sparse_ulysses_v3'):
+                    proc.use_sparse_ulysses_v3 = True
+                    proc.sparse_ulysses_v3 = su_v3
+                    proc.sparse_ulysses_v3_cp_group = cp_group
+                    proc.sparse_ulysses_v3_mode = args.su_v3_mode
+                    proc.sparse_ulysses_v3_ulysses_size = ulysses_size or 1
+                    proc.sparse_ulysses_v3_ring_size = ring_size or 1
+                    proc.sparse_ulysses_v3_attn_mode = args.su_v3_attn_mode
+                    proc.sparse_ulysses_v3_ring_method = args.su_v3_ring_method
+                    attached_count += 1
+        logger.info(f"[SU-v3] Attached to {attached_count} processor instances.")
+
+        target_device = torch.device(f"cuda:{local_rank}")
+        if str(pipe.device) != str(target_device):
+            pipe.to(target_device)
+            logger.info(f"[SU-v3] Moved pipeline to {target_device} (was {pipe.device})")
 
     if args.sparse_ulysses:
         import torch.distributed as dist
@@ -296,6 +516,8 @@ if __name__ == "__main__":
             min_kc_ratio=args.min_kc_ratio,
             warmup_steps=args.sparse_ulysses_warmup_steps,
             alloc_metric=args.sparse_ulysses_alloc_metric,
+            tile_br=getattr(args, 'su_v2_tile_br', 64),
+            tile_bc=getattr(args, 'su_v2_tile_bc', 128),
         )
 
         # Attach sparse Ulysses to EVERY processor INSTANCE (not just class)
@@ -375,3 +597,32 @@ if __name__ == "__main__":
                 logger.info(f"[SU-v2] step #{loads['step']}: "
                             f"imbalance={loads['imbalance_ratio']:.3f}x "
                             f"per_rank={loads['per_rank_compute_ms']}")
+
+    if args.sparse_ulysses_standard:
+        su_std_ref = None
+        for block in pipe.transformer.blocks:
+            if hasattr(block, 'attn1') and hasattr(block.attn1, 'processor'):
+                proc = block.attn1.processor
+                if getattr(proc, 'sparse_ulysses_standard', None) is not None:
+                    su_std_ref = proc.sparse_ulysses_standard
+                    break
+        if su_std_ref is not None:
+            su_std_ref.print_summary()
+
+    if args.sparse_ulysses_v3:
+        su_v3_ref = None
+        for block in pipe.transformer.blocks:
+            if hasattr(block, 'attn1') and hasattr(block.attn1, 'processor'):
+                proc = block.attn1.processor
+                if getattr(proc, 'sparse_ulysses_v3', None) is not None:
+                    su_v3_ref = proc.sparse_ulysses_v3
+                    break
+        if su_v3_ref is not None:
+            su_v3_ref.print_summary()
+            su_v3_ref.print_per_head_summary()
+            loads = su_v3_ref.get_balanced_loads()
+            if loads:
+                logger.info(f"[SU-v3] step #{loads['step']}: "
+                            f"imbalance={loads['imbalance_ratio']:.3f}x "
+                            f"per_rank={loads['per_rank_compute_ms']}")
+            su_v3_ref.clear_cache()

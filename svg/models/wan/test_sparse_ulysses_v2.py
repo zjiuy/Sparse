@@ -73,7 +73,7 @@ def test_redistribute_meta_single():
 
 
 def test_burden_and_alloc():
-    """Burden computation + two-metric allocation sanity."""
+    """Burden computation + three-metric allocation sanity (incl. tile_adjusted)."""
     B, H, qc, kc = 1, 4, 5, 10
     dynamic_map = torch.zeros(B, H, qc, kc, dtype=torch.bool)
     for h in range(H):
@@ -82,17 +82,40 @@ def test_burden_and_alloc():
     qsz = torch.ones(B, H, qc) * 100
     ksz = torch.ones(B, H, kc) * 50
 
+    # Basic: density + blocks (backward-compatible, no tile)
     density, blocks = compute_per_head_burden(dynamic_map, qsz, ksz)
     assert density[0] > density[3], "head 0 should be denser than head 3"
     assert blocks[0] > blocks[3], "head 0 should have more blocks than head 3"
 
-    # allocation over 2 ranks by both metrics
+    # With tile_burden
+    density2, blocks2, tile_burden = compute_per_head_burden(
+        dynamic_map, qsz, ksz, return_tile_burden=True, Br=64, Bc=128,
+    )
+    assert torch.allclose(density, density2), "density should match with/without tile"
+    assert torch.allclose(blocks, blocks2), "blocks should match with/without tile"
+
+    # Manual verification of tile_burden:
+    # qsz=100 => ceil(100/64)=2 Q-tiles, ksz=50 => ceil(50/128)=1 K-tile
+    # Per active block: 2*1=2 tile cost
+    # Head 0: 10 active blocks => 20 tiles
+    # Head 1: 7 active blocks (keep=7, but 0-indexed... actually keep=10*0.75=7.5->7) => 14 tiles
+    # Wait: h=0 keep=10, h=1 keep=7, h=2 keep=5, h=3 keep=2
+    # Head 0: 10 blocks * 2 = 20, Head 1: 7*2=14, Head 2: 5*2=10, Head 3: 2*2=4
+    expected_tile = torch.tensor([20.0, 14.0, 10.0, 4.0])
+    assert torch.allclose(tile_burden, expected_tile), \
+        f"tile_burden mismatch: {tile_burden.tolist()} vs {expected_tile.tolist()}"
+    assert tile_burden[0] > tile_burden[3], "head 0 should have higher tile burden"
+
+    # allocation over 2 ranks by all three metrics
     idx_sp, num_sp = solve_head_allocation((1.0 - density).tolist(), 2)
     idx_blk, num_blk = solve_head_allocation(blocks.tolist(), 2)
-    assert sum(num_sp) == H and sum(num_blk) == H
-    print(f"  ✓ burden+alloc: density={[f'{d:.2f}' for d in density.tolist()]} "
+    idx_tile, num_tile = solve_head_allocation(tile_burden.tolist(), 2)
+    assert sum(num_sp) == H and sum(num_blk) == H and sum(num_tile) == H
+
+    print(f"  OK burden+alloc: density={[f'{d:.2f}' for d in density.tolist()]} "
           f"blocks={[f'{b:.0f}' for b in blocks.tolist()]} "
-          f"num_sp={num_sp} num_blk={num_blk}")
+          f"tile={[f'{t:.1f}' for t in tile_burden.tolist()]}")
+    print(f"    num_sp={num_sp} num_blk={num_blk} num_tile={num_tile}")
 
 
 def test_all_gather_single():

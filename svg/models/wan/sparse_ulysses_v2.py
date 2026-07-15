@@ -252,17 +252,161 @@ def _balanced_head_redistribute(
     return out
 
 
-def _balanced_head_redistribute_diffonly(
-    x, cp_group, idx_list, num_list, src_num_list
-):
-    """OPTIMIZATION HOOK — send only heads that actually move (P2P diff-only).
+def _diffonly_is_safe(idx_list: List[int], num_list: List[int],
+                       src_num_list: List[int]) -> bool:
+    """Check whether diff-only redistribute is safe for ALL ranks.
 
-    Not implemented in v1. Falls back to the full redistribute so callers can
-    switch to this name without behavioral change once implemented.
+    Diff-only sends only heads whose destination rank ≠ source rank.  This is
+    unsafe when any rank sends *nothing* (``total_moving == 0``) because NCCL
+    ``all_to_all_single`` may hang with an empty input tensor on that rank.
+
+    Both ranks must agree on the communication pattern, so this check is
+    deterministic from the global allocation (same ``idx_list``/``num_list``
+    on every rank after the stats all_gather).
+
+    Returns True when every rank has at least one head that changes rank.
     """
-    # TODO(perf): P2P-send only heads whose dest rank != src rank; keep resident
-    #             heads in place. Requires matching send/recv head-id routing.
-    return _balanced_head_redistribute(x, cp_group, idx_list, num_list, src_num_list)
+    for r in range(len(num_list)):
+        r_start = sum(src_num_list[:r])
+        r_heads = set(range(r_start, r_start + src_num_list[r]))
+        dst_start = sum(num_list[:r])
+        r_targets = set(idx_list[dst_start:dst_start + num_list[r]])
+        if r_heads.issubset(r_targets):
+            # All of rank r's heads stay → rank r sends nothing → unsafe.
+            return False
+    return True
+
+
+def _balanced_head_redistribute_diffonly(
+    x: torch.Tensor,
+    cp_group,
+    idx_list: List[int],
+    num_list: List[int],
+    src_num_list: List[int],
+) -> torch.Tensor:
+    """Redistribute only heads that CHANGE rank via all-to-all; keep resident heads.
+
+    Unlike ``_balanced_head_redistribute`` which sends ALL heads (including self-
+    sends), this sends only heads whose destination rank differs from their source
+    rank.  For typical 2-GPU allocations like [5, 7] from a [6, 6] uniform layout,
+    only **1 head** moves instead of 6 — an ~83% reduction in communication volume.
+
+    Heads that stay on their source rank are kept in place and reordered at the end
+    with zero network traffic.
+    """
+    B, H_src_local, S, D = x.shape
+    P = dist.get_world_size(cp_group) if cp_group is not None else 1
+    rank = dist.get_rank(cp_group) if cp_group is not None else 0
+
+    if P == 1:
+        return x[:, idx_list, :, :].contiguous()
+
+    # ---- map global head-id → destination rank (shared routing table) ----------
+    dest_rank_of_head: Dict[int, int] = {}
+    cursor = 0
+    for r in range(P):
+        for h in idx_list[cursor:cursor + num_list[r]]:
+            dest_rank_of_head[h] = r
+        cursor += num_list[r]
+
+    # ---- classify every local head as *keep* or *send* ------------------------
+    src_start = sum(src_num_list[:rank])
+    local_global_ids = list(range(src_start, src_start + H_src_local))
+
+    my_dst_start = sum(num_list[:rank])
+    my_dst_heads = set(idx_list[my_dst_start:my_dst_start + num_list[rank]])
+
+    keep_local_idx: List[int] = []               # heads staying on this rank
+    send_order: List[List[int]] = [[] for _ in range(P)]  # moving heads → dest rank
+
+    for li, gid in enumerate(local_global_ids):
+        if gid in my_dst_heads:
+            keep_local_idx.append(li)
+        else:
+            send_order[dest_rank_of_head[gid]].append(li)
+
+    # ---- fast path: nothing moves in EITHER direction → just reorder ---------
+    total_moving = sum(len(so) for so in send_order)
+
+    # Compute receive counts early — needed for the fast-path guard.
+    # (A rank may send nothing but still need to RECEIVE heads from others.)
+    recv_head_counts: List[int] = []
+    recv_src_global_ids: List[List[int]] = []
+    for s in range(P):
+        if s == rank:
+            recv_head_counts.append(0)
+            recv_src_global_ids.append([])
+            continue
+        s_start = sum(src_num_list[:s])
+        s_heads = set(range(s_start, s_start + src_num_list[s]))
+        got = sorted(my_dst_heads & s_heads)
+        recv_head_counts.append(len(got))
+        recv_src_global_ids.append(got)
+    total_recv_heads = sum(recv_head_counts)
+
+    if total_moving == 0 and total_recv_heads == 0:
+        target_order = idx_list[my_dst_start:my_dst_start + num_list[rank]]
+        pos = {g: i for i, g in enumerate(local_global_ids)}
+        reorder = [pos[g] for g in target_order]
+        return x[:, reorder, :, :].contiguous()
+
+    # ---- build send buffer (moving heads only, grouped by destination rank) ---
+    perm_send = [li for r in range(P) for li in send_order[r]]
+    x_send = x[:, perm_send, :, :].contiguous()   # [B, H_moving, S, D]
+    input_head_counts = [len(send_order[r]) for r in range(P)]
+    input_split_sizes = [B * c * S * D for c in input_head_counts]
+
+    output_split_sizes = [B * c * S * D for c in recv_head_counts]
+    total_recv = sum(output_split_sizes)
+
+    # ---- all-to-all for moving heads only ------------------------------------
+    if total_recv > 0:
+        x_flat = x_send.permute(1, 0, 2, 3).contiguous().view(-1)
+        output_flat = torch.empty(total_recv, device=x.device, dtype=x.dtype)
+        dist.all_to_all_single(
+            output_flat, x_flat,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=cp_group,
+        )
+
+        # reassemble → [H_recv, B, S, D]
+        chunks: List[torch.Tensor] = []
+        offset = 0
+        for c in recv_head_counts:
+            sz = B * c * S * D
+            if c > 0:
+                chunk = output_flat[offset:offset + sz].reshape(c, B, S, D)
+                chunks.append(chunk)
+            offset += sz
+        recv = torch.cat(chunks, dim=0) if chunks else \
+            torch.empty(0, B, S, D, device=x.device, dtype=x.dtype)
+    else:
+        recv = torch.empty(0, B, S, D, device=x.device, dtype=x.dtype)
+
+    # ---- merge kept + received, reorder to target (idx_list) order -----------
+    keep_global_ids = [local_global_ids[li] for li in keep_local_idx]
+    recv_global_ids_flat = [g for s in range(P) for g in recv_src_global_ids[s]]
+    all_local_gids = keep_global_ids + recv_global_ids_flat
+
+    # keep heads → head-major: [H_keep, B, S, D]
+    x_keep_h = x[:, keep_local_idx, :, :].permute(1, 0, 2, 3) \
+        if keep_local_idx else \
+        torch.empty(0, B, S, D, device=x.device, dtype=x.dtype)
+
+    if x_keep_h.shape[0] > 0 and recv.shape[0] > 0:
+        merged = torch.cat([x_keep_h, recv], dim=0)      # [H_total, B, S, D]
+    elif x_keep_h.shape[0] > 0:
+        merged = x_keep_h
+    else:
+        merged = recv
+
+    target_order = idx_list[my_dst_start:my_dst_start + num_list[rank]]
+    pos_in_merged = {g: i for i, g in enumerate(all_local_gids)}
+    reorder = [pos_in_merged[g] for g in target_order]
+    merged = merged[reorder, :, :, :]                     # [H_dst, B, S, D]
+    out = merged.permute(1, 0, 2, 3).contiguous()         # [B, H_dst, S, D]
+    return out
 
 
 def _balanced_a2a_head_to_seq(
@@ -413,6 +557,180 @@ def _balanced_head_redistribute_multi(
     return results
 
 
+def _balanced_head_redistribute_multi_diffonly(
+    tensors: List[torch.Tensor],
+    cp_group,
+    idx_list: List[int],
+    num_list: List[int],
+    src_num_list: List[int],
+) -> List[torch.Tensor]:
+    """Fused diff-only balanced redistribution: 1 all-to-all for N tensors.
+
+    Like ``_balanced_head_redistribute_multi`` but only sends heads that CHANGE
+    rank.  All tensors share the same head routing.  Non-float dtypes are cast to
+    float32 for the collective and restored afterwards.
+
+    This is the fused-QKV companion to ``_balanced_head_redistribute_diffonly``.
+    Use it when you have 3 tensors (Q, K, V) that move together — 1 network round
+    instead of 3.
+    """
+    if len(tensors) == 0:
+        return []
+
+    P = dist.get_world_size(cp_group) if cp_group is not None else 1
+    rank = dist.get_rank(cp_group) if cp_group is not None else 0
+    B = tensors[0].shape[0]
+    H_src = tensors[0].shape[1]
+
+    # ---- shared routing table ------------------------------------------------
+    dest_rank_of_head: Dict[int, int] = {}
+    cursor = 0
+    for r in range(P):
+        for h in idx_list[cursor:cursor + num_list[r]]:
+            dest_rank_of_head[h] = r
+        cursor += num_list[r]
+
+    src_start = sum(src_num_list[:rank])
+    local_global_ids = list(range(src_start, src_start + H_src))
+    my_dst_start = sum(num_list[:rank])
+    my_dst_heads = set(idx_list[my_dst_start:my_dst_start + num_list[rank]])
+
+    # ---- classify: keep vs send -----------------------------------------------
+    keep_local_idx: List[int] = []
+    send_order: List[List[int]] = [[] for _ in range(P)]
+
+    for li, gid in enumerate(local_global_ids):
+        if gid in my_dst_heads:
+            keep_local_idx.append(li)
+        else:
+            send_order[dest_rank_of_head[gid]].append(li)
+
+    total_moving = sum(len(so) for so in send_order)
+
+    # ---- flatten + concat all tensors → [B, H_src, F_total] -------------------
+    flat_parts: List[torch.Tensor] = []
+    meta: List[Tuple] = []   # (orig_shape, trailing, F_i, orig_dtype)
+    for t in tensors:
+        trailing = t.shape[2:]
+        orig_dtype = t.dtype
+        if t.dtype not in (torch.float32, torch.float16, torch.bfloat16):
+            t_float = t.float()
+        else:
+            t_float = t
+        flat = t_float.reshape(B, H_src, -1)
+        flat_parts.append(flat)
+        meta.append((t.shape, trailing, flat.shape[-1], orig_dtype))
+
+    fused = torch.cat(flat_parts, dim=-1)               # [B, H_src, F_total]
+    F_total = fused.shape[-1]
+
+    # ---- compute receive counts early (needed for fast-path guard) --------------
+    recv_head_counts: List[int] = []
+    recv_src_gids: List[List[int]] = []
+    for s in range(P):
+        if s == rank:
+            recv_head_counts.append(0)
+            recv_src_gids.append([])
+            continue
+        s_start = sum(src_num_list[:s])
+        s_heads = set(range(s_start, s_start + src_num_list[s]))
+        got = sorted(my_dst_heads & s_heads)
+        recv_head_counts.append(len(got))
+        recv_src_gids.append(got)
+    total_recv_heads = sum(recv_head_counts)
+
+    if total_moving == 0 and total_recv_heads == 0:
+        # Fast path: nothing moves in either direction, just reorder in-place.
+        target_order = idx_list[my_dst_start:my_dst_start + num_list[rank]]
+        pos = {g: i for i, g in enumerate(local_global_ids)}
+        reorder = [pos[g] for g in target_order]
+        H_dst = num_list[rank]
+        results: List[torch.Tensor] = []
+        offset = 0
+        for orig_shape, trailing, F_i, orig_dtype in meta:
+            chunk = fused[:, reorder, offset:offset + F_i]
+            chunk = chunk.reshape(B, H_dst, *trailing)
+            if chunk.dtype != orig_dtype:
+                chunk = chunk.to(orig_dtype)
+            results.append(chunk)
+            offset += F_i
+        return results
+
+    # ---- send buffer: moving heads only --------------------------------------
+    perm_send = [li for r in range(P) for li in send_order[r]]
+    fused_send = fused[:, perm_send, :].contiguous()     # [B, H_moving, F]
+
+    # Pack as [B, H_moving, F] → [H_moving, B, 1, F] → flatten
+    fused_4d = fused_send.permute(1, 0, 2).unsqueeze(2)  # [H_moving, B, 1, F]
+    x_flat = fused_4d.contiguous().view(-1)
+
+    input_head_counts = [len(send_order[r]) for r in range(P)]
+    input_split_sizes = [B * c * 1 * F_total for c in input_head_counts]
+
+    output_split_sizes = [B * c * 1 * F_total for c in recv_head_counts]
+    total_recv = sum(output_split_sizes)
+
+    # ---- all-to-all for moving heads -----------------------------------------
+    if total_recv > 0:
+        output_flat = torch.empty(total_recv, device=fused.device, dtype=fused.dtype)
+        dist.all_to_all_single(
+            output_flat, x_flat,
+            output_split_sizes=output_split_sizes,
+            input_split_sizes=input_split_sizes,
+            group=cp_group,
+        )
+        # reassemble → [H_recv, B, 1, F]
+        chunks: List[torch.Tensor] = []
+        offset = 0
+        for c in recv_head_counts:
+            sz = B * c * 1 * F_total
+            if c > 0:
+                chunk = output_flat[offset:offset + sz].reshape(c, B, 1, F_total)
+                chunks.append(chunk)
+            offset += sz
+        recv_4d = torch.cat(chunks, dim=0) if chunks else \
+            torch.empty(0, B, 1, F_total, device=fused.device, dtype=fused.dtype)
+        recv_fused = recv_4d.squeeze(2)                  # [H_recv, B, F]
+    else:
+        recv_fused = torch.empty(0, B, F_total, device=fused.device, dtype=fused.dtype)
+
+    # ---- merge kept + received, reorder --------------------------------------
+    keep_global_ids = [local_global_ids[li] for li in keep_local_idx]
+    recv_global_ids_flat = [g for s in range(P) for g in recv_src_gids[s]]
+    all_local_gids = keep_global_ids + recv_global_ids_flat
+
+    fused_keep_h = fused[:, keep_local_idx, :].permute(1, 0, 2) \
+        if keep_local_idx else \
+        torch.empty(0, B, F_total, device=fused.device, dtype=fused.dtype)
+
+    if fused_keep_h.shape[0] > 0 and recv_fused.shape[0] > 0:
+        merged = torch.cat([fused_keep_h, recv_fused], dim=0)
+    elif fused_keep_h.shape[0] > 0:
+        merged = fused_keep_h
+    else:
+        merged = recv_fused
+
+    target_order = idx_list[my_dst_start:my_dst_start + num_list[rank]]
+    pos_in_merged = {g: i for i, g in enumerate(all_local_gids)}
+    reorder = [pos_in_merged[g] for g in target_order]
+    merged = merged[reorder, :, :]                        # [H_dst, B, F]
+    H_dst = merged.shape[0]
+    fused_out = merged.permute(1, 0, 2).contiguous()      # [B, H_dst, F]
+
+    # ---- split into original tensors -----------------------------------------
+    results = []
+    offset = 0
+    for orig_shape, trailing, F_i, orig_dtype in meta:
+        chunk = fused_out[:, :, offset:offset + F_i]
+        chunk = chunk.reshape(B, H_dst, *trailing)
+        if chunk.dtype != orig_dtype:
+            chunk = chunk.to(orig_dtype)
+        results.append(chunk)
+        offset += F_i
+
+    return results
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Stats Collection
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -422,18 +740,40 @@ def compute_per_head_burden(
     dynamic_map: torch.Tensor,       # [B, H_local, qc, kc]
     q_cluster_sizes: torch.Tensor,   # [B, H_local, qc]
     k_cluster_sizes: torch.Tensor,   # [B, H_local, kc]
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Per-head (density, active_blocks) from K-Means results.
+    return_tile_burden: bool = False,
+    Br: int = 64,
+    Bc: int = 128,
+):
+    """Per-head (density, active_blocks, [tile_burden]) from K-Means results.
 
     density:       token-weighted block density (0~1, lower = sparser)
-    active_blocks: number of selected Q×K blocks (MMA proxy)
+    active_blocks: number of selected QxK blocks (unweighted count)
+    tile_burden:   per-head sum of ceil(qc_sz/Br)*ceil(kc_sz/Bc) over active
+                   blocks. Directly proportional to Tensor Core tile count.
+                   Only returned when return_tile_burden=True.
+
+    Br, Bc: FA2 kernel Q-tile and KV-tile sizes (default 64, 128 for Ampere).
+            Used only when return_tile_burden=True.
     """
+    import math
+
     clustered_block_size = q_cluster_sizes[:, :, :, None].float() * k_cluster_sizes[:, :, None, :].float()
     masked_block_size = clustered_block_size * dynamic_map.float()
     density = masked_block_size.sum(dim=(2, 3)) / clustered_block_size.sum(dim=(2, 3)).clamp(min=1)
     density = density.mean(dim=0)  # [H_local]
 
     active_blocks = dynamic_map.sum(dim=(2, 3)).float().mean(dim=0)  # [H_local]
+
+    if return_tile_burden:
+        # Tile-adjusted burden: ceil(qc_sz/Br) * ceil(kc_sz/Bc) per active block.
+        # This accounts for Tensor Core tile quantization waste.
+        q_tiles = (q_cluster_sizes.float() + Br - 1) // Br   # ceil division
+        k_tiles = (k_cluster_sizes.float() + Bc - 1) // Bc   # ceil division
+        # Per-block tile cost: outer product [B, H_local, qc, kc]
+        tile_cost = q_tiles[:, :, :, None] * k_tiles[:, :, None, :]
+        tile_burden = (tile_cost * dynamic_map.float()).sum(dim=(2, 3)).mean(dim=0)
+        return density, active_blocks, tile_burden
+
     return density, active_blocks
 
 
@@ -481,17 +821,21 @@ def all_gather_head_stats_fused(
     local_head_ids: torch.Tensor,      # [H_local] global ids
     num_heads: int,
     cp_group,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """Fused all-gather for density+blocks: 2 all_gather calls (was 6).
+    local_tile: Optional[torch.Tensor] = None,  # [H_local] or None
+) -> Tuple[torch.Tensor, ...]:
+    """Fused all-gather for density+blocks[+tile_burden]: 2 all_gather calls.
 
-    Optimization over calling all_gather_head_stats() twice:
+    Optimization over calling all_gather_head_stats() separately:
       - Removes the h_counts probe (uniform layout → fixed H/P per rank).
-      - Packs density+blocks into [H_local, 2] so one all_gather handles both.
+      - Packs density+blocks[+tile] into [H_local, 2 or 3] so one all_gather
+        handles all metrics.
 
-    Returns: (global_density[H], global_blocks[H]) as float tensors.
+    When local_tile is provided, returns (global_density, global_blocks, global_tile).
+    Otherwise returns (global_density, global_blocks).
     """
     P = dist.get_world_size(cp_group) if cp_group is not None else 1
     device = local_density.device
+    n_metrics = 3 if local_tile is not None else 2
 
     if P == 1:
         out_d = torch.zeros(num_heads, dtype=torch.float, device=device)
@@ -499,18 +843,23 @@ def all_gather_head_stats_fused(
         ids = local_head_ids.long()
         out_d[ids] = local_density.float()
         out_b[ids] = local_blocks.float()
+        if local_tile is not None:
+            out_t = torch.zeros(num_heads, dtype=torch.float, device=device)
+            out_t[ids] = local_tile.float()
+            return out_d, out_b, out_t
         return out_d, out_b
 
     H_per_rank = num_heads // P
     H_local = local_density.numel()
 
-    # Pack density + blocks into [H_local, 2].
-    local_packed = torch.stack(
-        [local_density.float(), local_blocks.float()], dim=-1
-    )  # [H_local, 2]
+    # Pack density + blocks + [tile] into [H_local, n_metrics].
+    tensors = [local_density.float(), local_blocks.float()]
+    if local_tile is not None:
+        tensors.append(local_tile.float())
+    local_packed = torch.stack(tensors, dim=-1)  # [H_local, n_metrics]
 
     pad_ids = torch.full((H_per_rank,), -1, dtype=torch.long, device=device)
-    pad_stats = torch.zeros((H_per_rank, 2), dtype=torch.float, device=device)
+    pad_stats = torch.zeros((H_per_rank, n_metrics), dtype=torch.float, device=device)
     pad_ids[:H_local] = local_head_ids.long()
     pad_stats[:H_local] = local_packed
 
@@ -520,14 +869,18 @@ def all_gather_head_stats_fused(
     dist.all_gather(buf_stats, pad_stats, group=cp_group)  # call 2 of 2
 
     all_ids = torch.cat(buf_ids)
-    all_stats = torch.cat(buf_stats)  # [P * H_per_rank, 2]
+    all_stats = torch.cat(buf_stats)  # [P * H_per_rank, n_metrics]
     valid = all_ids >= 0
+    valid_ids = all_ids[valid]
 
     out_d = torch.zeros(num_heads, dtype=torch.float, device=device)
     out_b = torch.zeros(num_heads, dtype=torch.float, device=device)
-    valid_ids = all_ids[valid]
     out_d[valid_ids] = all_stats[valid, 0]
     out_b[valid_ids] = all_stats[valid, 1]
+    if local_tile is not None:
+        out_t = torch.zeros(num_heads, dtype=torch.float, device=device)
+        out_t[valid_ids] = all_stats[valid, 2]
+        return out_d, out_b, out_t
     return out_d, out_b
 
 
@@ -549,6 +902,8 @@ class SparseUlyssesV2Attention:
         top_p: float = 0.9,
         min_kc_ratio: float = 0.0,
         alloc_metric: str = "active_blocks",
+        tile_br: int = 64,
+        tile_bc: int = 128,
     ):
         self.cp_group = cp_group
         self.world_size = dist.get_world_size(cp_group) if cp_group is not None else 1
@@ -561,6 +916,8 @@ class SparseUlyssesV2Attention:
         self.top_p = top_p
         self.min_kc_ratio = min_kc_ratio
         self.alloc_metric = alloc_metric
+        self.tile_br = tile_br
+        self.tile_bc = tile_bc
 
         self.step_count = 0
         self.timing_records: List[Dict] = []
@@ -569,6 +926,64 @@ class SparseUlyssesV2Attention:
         # First call for a layer uses kmeans_iter_init (cold); subsequent calls
         # warm-start from cached centroids with kmeans_iter_step.
         self._centroid_cache: Dict[int, Tuple[torch.Tensor, torch.Tensor]] = {}
+
+    # ------------------------------------------------------------------
+    @torch.no_grad()
+    def warmup_centroids(
+        self,
+        query: torch.Tensor,   # [B, H, S, D] full sequence, full heads (dense step)
+        key: torch.Tensor,
+        layer_idx: int,
+        warmup_iters: int = 5,
+    ):
+        """Seed centroid cache during dense-attention steps.
+
+        Called from the full-attention path (dense steps) to populate
+        ``_centroid_cache`` before the first sparse step.  Only runs when
+        the cache for *layer_idx* is empty, so each layer is warmed up
+        exactly once.
+
+        The K-Means operates on the heads that will be local in the uniform
+        A2A layout (``self.rank * heads_per_rank`` …), matching what the
+        sparse-path ``kmeans_adapter`` sees after the first all-to-all.
+        """
+        if layer_idx in self._centroid_cache:
+            return  # already warmed up
+
+        from svg.kmeans_utils import batch_kmeans_Euclid
+
+        B, H_full, S, D = query.shape
+        P = self.world_size
+        hp = H_full // P                          # heads_per_rank
+
+        # Select the same head slice that the uniform A2A would send here.
+        q_loc = query[:, self.rank * hp:(self.rank + 1) * hp, :, :].contiguous()
+        k_loc = key[:,   self.rank * hp:(self.rank + 1) * hp, :, :].contiguous()
+
+        qlabels, qcentroids, qc_sizes, _ = batch_kmeans_Euclid(
+            q_loc.reshape(B * hp, S, D),
+            n_clusters=self.num_qc,
+            max_iters=warmup_iters,
+            init_centroids=None,
+        )
+        klabels, kcentroids, kc_sizes, _ = batch_kmeans_Euclid(
+            k_loc.reshape(B * hp, S, D),
+            n_clusters=self.num_kc,
+            max_iters=warmup_iters,
+            init_centroids=None,
+        )
+        self._centroid_cache[layer_idx] = (qcentroids.detach(), kcentroids.detach())
+
+        # ── Warm up tile_burden CUDA kernels (ceil-div, outer product, masked sum).
+        #     Without this the first sparse step pays a ~20s JIT compilation cost.
+        qc_v = qc_sizes.view(B, hp, self.num_qc)
+        kc_v = kc_sizes.view(B, hp, self.num_kc)
+        dummy_map = torch.ones(B, hp, self.num_qc, self.num_kc,
+                               dtype=torch.float, device=query.device)
+        compute_per_head_burden(
+            dummy_map, qc_v, kc_v,
+            return_tile_burden=True, Br=self.tile_br, Bc=self.tile_bc,
+        )
 
     def forward(
         self,
@@ -661,46 +1076,94 @@ class SparseUlyssesV2Attention:
 
         # ================================================================
         # ③ Stats + allocation (CURRENT step drives CURRENT step)
+        #    TIMED — exposes the all_gather + DP solver overhead.
         # ================================================================
-        local_density, local_blocks = compute_per_head_burden(
-            dynamic_map, qc_sizes_v, kc_sizes_v
-        )
+        t_stats = time.time()
+
+        # Lazy tile_burden: only compute when using tile_adjusted metric.
+        need_tile = (self.alloc_metric == "tile_adjusted")
+        if need_tile:
+            local_density, local_blocks, local_tile_burden = compute_per_head_burden(
+                dynamic_map, qc_sizes_v, kc_sizes_v,
+                return_tile_burden=True, Br=self.tile_br, Bc=self.tile_bc,
+            )
+        else:
+            local_density, local_blocks = compute_per_head_burden(
+                dynamic_map, qc_sizes_v, kc_sizes_v,
+                return_tile_burden=False, Br=self.tile_br, Bc=self.tile_bc,
+            )
+            local_tile_burden = None
+
         local_ids_t = torch.tensor(uniform_local_ids, device=query.device)
         if _V2_FUSION:
-            global_density, global_blocks = all_gather_head_stats_fused(
-                local_density, local_blocks, local_ids_t, H, self.cp_group
-            )
+            if need_tile:
+                global_density, global_blocks, global_tile = all_gather_head_stats_fused(
+                    local_density, local_blocks, local_ids_t, H, self.cp_group,
+                    local_tile=local_tile_burden,
+                )
+            else:
+                global_density, global_blocks = all_gather_head_stats_fused(
+                    local_density, local_blocks, local_ids_t, H, self.cp_group,
+                )
+                global_tile = None
         else:
             global_density = all_gather_head_stats(local_density, local_ids_t, H, self.cp_group)
             global_blocks = all_gather_head_stats(local_blocks, local_ids_t, H, self.cp_group)
+            if need_tile:
+                global_tile = all_gather_head_stats(local_tile_burden, local_ids_t, H, self.cp_group)
+            else:
+                global_tile = None
 
         burden_sp = (1.0 - global_density).tolist()
         burden_blk = global_blocks.tolist()
-        alloc_sp, num_sp = solve_head_allocation(burden_sp, P)
-        alloc_blk, num_blk = solve_head_allocation(burden_blk, P)
+        burden_tile = global_tile.tolist() if global_tile is not None else burden_blk
 
-        # Compare the two metrics using block count as the "true" burden.
-        sp_loads = self._eval_loads(alloc_sp, num_sp, burden_blk)
-        blk_loads = self._eval_loads(alloc_blk, num_blk, burden_blk)
-
+        # Lazy DP: only solve all 3 metrics every 10 steps (for logging).
+        # Every step solves ONLY the active alloc_metric.
+        log_this_step = (self.rank == 0 and self.step_count % 10 == 0)
         if self.alloc_metric == "sparsity":
+            alloc_sp, num_sp = solve_head_allocation(burden_sp, P)
             idx_list, num_list = alloc_sp, num_sp
-        else:
+            if log_this_step:
+                alloc_blk, num_blk = solve_head_allocation(burden_blk, P)
+                alloc_tile, num_tile = solve_head_allocation(burden_tile, P)
+        elif self.alloc_metric == "tile_adjusted":
+            alloc_tile, num_tile = solve_head_allocation(burden_tile, P)
+            idx_list, num_list = alloc_tile, num_tile
+            if log_this_step:
+                alloc_sp, num_sp = solve_head_allocation(burden_sp, P)
+                alloc_blk, num_blk = solve_head_allocation(burden_blk, P)
+        else:  # active_blocks
+            alloc_blk, num_blk = solve_head_allocation(burden_blk, P)
             idx_list, num_list = alloc_blk, num_blk
+            if log_this_step:
+                alloc_sp, num_sp = solve_head_allocation(burden_sp, P)
+                alloc_tile, num_tile = solve_head_allocation(burden_tile, P)
 
-        if self.rank == 0 and self.step_count % 10 == 0:
+        if log_this_step:
+            sp_loads = self._eval_loads(alloc_sp, num_sp, burden_tile)
+            blk_loads = self._eval_loads(alloc_blk, num_blk, burden_tile)
+            tile_loads = self._eval_loads(alloc_tile, num_tile, burden_tile)
             sp_imb = max(sp_loads) / (min(sp_loads) + 1e-8)
             blk_imb = max(blk_loads) / (min(blk_loads) + 1e-8)
+            tile_imb = max(tile_loads) / (min(tile_loads) + 1e-8)
             print(
                 f"[SU-v2][alloc] step={self.step_count} L={layer_idx} "
                 f"metric={self.alloc_metric} | "
                 f"sparsity: num={num_sp} imb={sp_imb:.3f}x | "
-                f"blocks: num={num_blk} imb={blk_imb:.3f}x",
+                f"blocks: num={num_blk} imb={blk_imb:.3f}x | "
+                f"tile: num={num_tile} imb={tile_imb:.3f}x",
                 flush=True,
             )
 
+        if query.is_cuda:
+            torch.cuda.synchronize()
+        stats_ms = (time.time() - t_stats) * 1000.0
+
         # ================================================================
         # ④ Balanced All-to-All: redistribute WHOLE heads (QKV + metadata)
+        #    QKV uses diff-only when safe (both ranks send >0 heads);
+        #    falls back to full redistribute otherwise to avoid NCCL hangs.
         # ================================================================
         t2 = time.time()
 
@@ -708,13 +1171,22 @@ class SparseUlyssesV2Attention:
         qlabels_v = qlabels.view(B, H_u, S)
         klabels_v = klabels.view(B, H_u, S)
 
+        _use_diffonly = _diffonly_is_safe(idx_list, num_list, src_num_list)
+
         if _V2_FUSION:
-            # -- Fused QKV redistribution (1 call instead of 3) --
-            q_b, k_b, v_b = _balanced_head_redistribute_multi(
-                [q_u, k_u, v_u],
-                self.cp_group, idx_list, num_list, src_num_list,
-            )
-            # -- Fused metadata redistribution (1 call instead of 5-7) --
+            if _use_diffonly:
+                # -- Diff-only QKV (1 fused all-to-all for moving heads only) --
+                q_b, k_b, v_b = _balanced_head_redistribute_multi_diffonly(
+                    [q_u, k_u, v_u],
+                    self.cp_group, idx_list, num_list, src_num_list,
+                )
+            else:
+                # -- Full QKV (safe fallback for asymmetric allocations) --
+                q_b, k_b, v_b = _balanced_head_redistribute_multi(
+                    [q_u, k_u, v_u],
+                    self.cp_group, idx_list, num_list, src_num_list,
+                )
+            # -- Full metadata redistribution (small tensors) --
             meta_tensors = [qlabels_v, klabels_v, dynamic_map, qc_sizes_v, kc_sizes_v]
             if is_ear:
                 meta_tensors.extend([qcentroids_v, kcentroids_v])
@@ -726,10 +1198,14 @@ class SparseUlyssesV2Attention:
             if is_ear:
                 qcent_b, kcent_b = meta_moved[5], meta_moved[6]
         else:
-            # -- Original: 3+5~7 separate calls --
-            q_b = _balanced_head_redistribute(q_u, self.cp_group, idx_list, num_list, src_num_list)
-            k_b = _balanced_head_redistribute(k_u, self.cp_group, idx_list, num_list, src_num_list)
-            v_b = _balanced_head_redistribute(v_u, self.cp_group, idx_list, num_list, src_num_list)
+            if _use_diffonly:
+                q_b = _balanced_head_redistribute_diffonly(q_u, self.cp_group, idx_list, num_list, src_num_list)
+                k_b = _balanced_head_redistribute_diffonly(k_u, self.cp_group, idx_list, num_list, src_num_list)
+                v_b = _balanced_head_redistribute_diffonly(v_u, self.cp_group, idx_list, num_list, src_num_list)
+            else:
+                q_b = _balanced_head_redistribute(q_u, self.cp_group, idx_list, num_list, src_num_list)
+                k_b = _balanced_head_redistribute(k_u, self.cp_group, idx_list, num_list, src_num_list)
+                v_b = _balanced_head_redistribute(v_u, self.cp_group, idx_list, num_list, src_num_list)
             qlabels_b = _redistribute_head_meta(qlabels_v, self.cp_group, idx_list, num_list, src_num_list)
             klabels_b = _redistribute_head_meta(klabels_v, self.cp_group, idx_list, num_list, src_num_list)
             dynmap_b = _redistribute_head_meta(dynamic_map, self.cp_group, idx_list, num_list, src_num_list)
@@ -815,10 +1291,11 @@ class SparseUlyssesV2Attention:
             'mode': 'v2_balanced',
             'a2a1_ms': a2a1_ms,
             'kmeans_ms': kmeans_ms,
+            'stats_ms': stats_ms,
             'a2a2_ms': a2a2_ms,
             'compute_ms': compute_ms,
             'a2a_rev_ms': a2a_rev_ms,
-            'total_ms': a2a1_ms + kmeans_ms + a2a2_ms + compute_ms + a2a_rev_ms,
+            'total_ms': a2a1_ms + kmeans_ms + stats_ms + a2a2_ms + compute_ms + a2a_rev_ms,
             'local_heads': H_b,
             'avg_density': local_density.mean().item(),
             'total_blocks': int(local_blocks.sum().item()),
@@ -829,7 +1306,8 @@ class SparseUlyssesV2Attention:
             print(
                 f"[SU-v2] step={self.step_count:3d} L={layer_idx:2d} "
                 f"heads={H_b:2d} a2a1={a2a1_ms:6.2f} kms={kmeans_ms:6.2f} "
-                f"a2a2={a2a2_ms:6.2f} comp={compute_ms:7.2f} rev={a2a_rev_ms:6.2f} (ms)",
+                f"stats={stats_ms:6.2f} a2a2={a2a2_ms:6.2f} "
+                f"comp={compute_ms:7.2f} rev={a2a_rev_ms:6.2f} (ms)",
                 flush=True,
             )
 
@@ -880,11 +1358,13 @@ class SparseUlyssesV2Attention:
         revs  = [r['a2a_rev_ms'] for r in recs]
         totals = [r['total_ms'] for r in recs]
         kms = [r['kmeans_ms'] for r in recs]
+        stats = [r.get('stats_ms', 0.0) for r in recs]
         print(f"\n{'='*60}")
         print(f"[Sparse-Ulysses-V2] Timing Summary  (records={len(recs)})")
         print(f"  {'':>10} {'mean':>8} {'max':>8} {'min':>8}")
         print(f"  {'a2a1':>10} {np.mean(a2a1s):8.2f} {np.max(a2a1s):8.2f} {np.min(a2a1s):8.2f}  ms")
         print(f"  {'kmeans':>10} {np.mean(kms):8.2f} {np.max(kms):8.2f} {np.min(kms):8.2f}  ms")
+        print(f"  {'stats':>10} {np.mean(stats):8.2f} {np.max(stats):8.2f} {np.min(stats):8.2f}  ms")
         print(f"  {'a2a2':>10} {np.mean(a2a2s):8.2f} {np.max(a2a2s):8.2f} {np.min(a2a2s):8.2f}  ms")
         print(f"  {'compute':>10} {np.mean(comps):8.2f} {np.max(comps):8.2f} {np.min(comps):8.2f}  ms")
         print(f"  {'rev':>10} {np.mean(revs):8.2f} {np.max(revs):8.2f} {np.min(revs):8.2f}  ms")

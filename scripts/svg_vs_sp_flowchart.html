@@ -1,0 +1,463 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SVG vs V3 SP — 数据流对比</title>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { font-family: 'Segoe UI', system-ui, sans-serif; background: #0d1117; color: #c9d1d9; padding: 20px; }
+  h1 { text-align: center; color: #58a6ff; margin: 30px 0 10px; font-size: 1.8em; }
+  h2 { text-align: center; color: #8b949e; margin-bottom: 30px; font-size: 1.1em; font-weight: normal; }
+  .section-title { color: #f0883e; font-size: 1.5em; margin: 50px 0 20px; padding: 10px 20px; border-left: 4px solid #f0883e; background: #161b22; border-radius: 0 8px 8px 0; }
+  .mermaid-box { background: #ffffff; border-radius: 12px; padding: 30px; margin: 20px auto; max-width: 1400px; box-shadow: 0 4px 20px rgba(0,0,0,0.4); overflow-x: auto; }
+  .legend { display: flex; gap: 24px; justify-content: center; margin: 15px 0; flex-wrap: wrap; }
+  .legend-item { display: flex; align-items: center; gap: 6px; font-size: 0.9em; color: #8b949e; }
+  .legend-dot { width: 14px; height: 14px; border-radius: 3px; }
+  .comparison-table { margin: 30px auto; max-width: 1100px; border-collapse: collapse; }
+  .comparison-table th { background: #1f6feb; color: #fff; padding: 10px 16px; text-align: left; }
+  .comparison-table td { padding: 10px 16px; border-bottom: 1px solid #21262d; }
+  .comparison-table tr:nth-child(even) { background: #161b22; }
+  .comparison-table tr:nth-child(odd) { background: #0d1117; }
+  .note { background: #161b22; border: 1px solid #30363d; border-radius: 8px; padding: 16px 20px; margin: 15px auto; max-width: 1100px; color: #8b949e; font-size: 0.95em; line-height: 1.7; }
+  .note strong { color: #f0883e; }
+</style>
+</head>
+<body>
+
+<h1>🔀 原始 SVG vs 并行 SP(V3) — 完整数据流对比</h1>
+<h2>Sparse VideoGen Attention · Sparse Ulysses V3 (5种模式)</h2>
+
+<!-- ================================================================ -->
+<div class="section-title">📐 一、原始 SVG (Sparse Video Generation) — 单GPU 静态Mask</div>
+
+<div class="note">
+<strong>核心思想：</strong>视频注意力有"空间局部性"(相邻像素)和"时间连续性"(相邻帧)，设计两种固定几何Mask让每个Head<strong>在线选一个MSE更低的</strong>。
+</div>
+
+<div class="mermaid-box">
+<pre class="mermaid">
+flowchart TD
+    START(["🎬 输入: Q, K, V<br/>[B=2, H=40, S=18505, D=128]"])
+
+    JUDGE{"⚖️ 判断: layer &lt; first_layers_fp<br/>OR timestep &gt; first_times_fp?"}
+
+    START --> JUDGE
+
+    %% ── Full Attention Path ──
+    JUDGE -->|"✅ YES (前几层/高噪声步)"| FULL["🟢 全注意力 SDPA<br/>Q × Kᵀ → softmax → × V<br/>[B, 40, 18505, 128]"]
+
+    %% ── Sparse Attention Path ──
+    JUDGE -->|"❌ NO (中间层/低噪声步)"| S1["① 随机采样 Q rows<br/>num_sampled_rows=64<br/>sample_mse_max_row=10000"]
+
+    S1 --> S2["② 计算 Golden 全注意力输出<br/>q_sampled × Kᵀ → softmax → × V<br/>→ golden_output [B, H, 64, D]"]
+
+    S2 --> S3["③ 对每种 Mask 计算 MSE"]
+
+    S3 --> S3A["Mask A: Spatial (三对角)<br/>┌─────────────────┐<br/>│ 同一帧 ±width 的 token │<br/>│ 第一帧全关注       │<br/>│ 文本全关注         │<br/>└─────────────────┘<br/>masked_fill → softmax → ×V<br/>→ MSE_spatial [B, H]"]
+
+    S3 --> S3B["Mask B: Temporal (条纹)<br/>┌─────────────────┐<br/>│ 同空间位置跨所有帧  │<br/>│ 第一帧全关注       │<br/>│ 文本全关注         │<br/>└─────────────────┘<br/>masked_fill → softmax → ×V<br/>→ MSE_temporal [B, H]"]
+
+    S3A --> S4["④ Per-Head 决策<br/>best_mask[h] = argmin(MSE_spatial[h], MSE_temporal[h])<br/>→ best_mask_idx [B, H]"]
+    S3B --> S4
+
+    S4 --> S5["⑤ Head 分组重组<br/>fast_sparse_head_placement()<br/>选 Spatial 的 head → 一组<br/>选 Temporal 的 head → 一组"]
+
+    S5 --> S6["⑥ Sparse FlexAttention<br/>flex_attention(Q_grouped, K_grouped, V_grouped,<br/>              block_mask=pre_compiled)<br/>kernel: PyTorch flex_attention (Triton)"]
+
+    S6 --> S7["⑦ 恢复原始排列<br/>fast_hidden_states_placement()<br/>→ [B, 40, 18505, 128]"]
+
+    FULL --> OUT
+    S7 --> OUT
+
+    OUT["⑧ Output 投影<br/>transpose(1,2).flatten(2,3) → [B, 18505, 5120]<br/>to_out[0](Linear) + to_out[1](Dropout)<br/>→ [B, 18505, 5120]"]
+
+    OUT --> ENDNODE(["✅ 返回 TransformerBlock<br/>继续 Cross-Attn + FFN"])
+
+    style START fill:#1f6feb,color:#fff
+    style ENDNODE fill:#238636,color:#fff
+    style JUDGE fill:#d29922,color:#000
+    style FULL fill:#238636,color:#fff
+    style S1 fill:#f0883e,color:#fff
+    style S2 fill:#f0883e,color:#fff
+    style S3 fill:#f0883e,color:#fff
+    style S3A fill:#bc8cff,color:#fff
+    style S3B fill:#bc8cff,color:#fff
+    style S4 fill:#f0883e,color:#fff
+    style S5 fill:#f0883e,color:#fff
+    style S6 fill:#f0883e,color:#fff
+    style S7 fill:#f0883e,color:#fff
+    style OUT fill:#1f6feb,color:#fff
+</pre>
+</div>
+
+<div class="legend">
+  <div class="legend-item"><div class="legend-dot" style="background:#238636"></div> 全注意力路径</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#f0883e"></div> 稀疏注意力路径</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#bc8cff"></div> Mask评估 (MSE)</div>
+  <div class="legend-item"><div class="legend-dot" style="background:#d29922"></div> 决策节点</div>
+</div>
+
+<!-- ================================================================ -->
+<div class="section-title">🔀 二、并行 SP(V3) — 顶层模式分发</div>
+
+<div class="note">
+<strong>核心思想：</strong>用 <strong>K-Means 聚类</strong>替代固定Mask → 内容感知稀疏 + <strong>多GPU并行</strong>(Ulysses A2A / Ring P2P / Hybrid 2D Mesh) + <strong>负载均衡</strong>分配Head。
+</div>
+
+<div class="mermaid-box">
+<pre class="mermaid">
+flowchart TD
+    START(["🎬 输入: Q, K, V<br/>[B=2, H=40, S_full, D=128]<br/>每个GPU持有完整副本"])
+
+    DISP{"🔀 mode 参数?"}
+
+    START --> DISP
+
+    DISP -->|"ulysses_standard"| U_S["📦 子图A: Uniform Ulysses<br/>Scatter→KMeans→UniformA2A<br/>→BlockSparse→ReverseA2A<br/>head数: H/P = 10 (均匀)"]
+
+    DISP -->|"ulysses_balanced"| U_B["📦 子图B: Balanced Ulysses<br/>Scatter→KMeans→Stats→Alloc<br/>→BalancedA2A→BlockSparse<br/>head数: 8~12 (动态均衡)"]
+
+    DISP -->|"ring"| RING["📦 子图C: Ring Attention<br/>Scatter→KMeans→RingP2P<br/>→OnlineSoftmax合并<br/>head数: 40 (全部)"]
+
+    DISP -->|"hybrid"| HYB["📦 子图D: Hybrid 2D<br/>Scatter→UlyssesA2A→KMeans<br/>→RingAttn→ReverseA2A<br/>U×R=2×2 mesh"]
+
+    DISP -->|"hybrid_balanced"| HYB_B["📦 子图E: Hybrid Balanced<br/>KMeans(全组)→Stats→Alloc<br/>→BalancedA2A→RingAttn<br/>U×R=2×2 + 负载均衡"]
+
+    U_S --> OUT
+    U_B --> OUT
+    RING --> OUT
+    HYB --> OUT
+    HYB_B --> OUT
+
+    OUT(["✅ 输出: [B, 40, S_full, 128]<br/>原始 token 顺序恢复"])
+
+    OUT --> TBLOCK["→ TransformerBlock 继续<br/>Cross-Attn + FFN<br/>→ 下一层 / 下一步"]
+
+    style START fill:#1f6feb,color:#fff
+    style DISP fill:#d29922,color:#000
+    style OUT fill:#238636,color:#fff
+    style TBLOCK fill:#238636,color:#fff
+    style U_S fill:#58a6ff,color:#fff
+    style U_B fill:#58a6ff,color:#fff
+    style RING fill:#f0883e,color:#fff
+    style HYB fill:#bc8cff,color:#fff
+    style HYB_B fill:#bc8cff,color:#fff
+</pre>
+</div>
+
+<!-- ================================================================ -->
+<div class="section-title">📦 子图A+B: Ulysses 模式 (Head-Parallel)</div>
+
+<div class="note">
+<strong>并行策略：</strong>通过 All-to-All 交换 <strong>Head 维度</strong> 和 <strong>Sequence 维度</strong>。每个 GPU 最终持有 H/P 个 head 的完整序列。Balanced 模式下用 LPT/DP 算法不均匀分配 head 数量以均衡计算负载。
+</div>
+
+<div class="mermaid-box">
+<pre class="mermaid">
+flowchart TD
+    subgraph INPUT["每个GPU独立执行"]
+        Q0["⓪ Scatter 序列<br/>GPU_i: [B, 40, S/4, 128]"]
+    end
+
+    Q0 --> KMS["① Seq-Parallel K-Means<br/>输入 [B*40, S/4, 128]<br/>┌──────────────────────┐<br/>│ 每轮: 本地计算sum+count │<br/>│ All-Reduce 质心 (跨全组)  │<br/>│ centroids = sum/count     │<br/>│ 3轮迭代                  │<br/>└──────────────────────┘<br/>→ qlabels [B*40, S/4]<br/>→ qcentroids [B*40, 50, 128]<br/>→ kcentroids [B*40, 200, 128]"]
+
+    KMS --> DMAP["② Dynamic Map<br/>||qcent_i - kcent_j||² × cluster_sizes<br/>→ top_p=0.9 筛选<br/>→ [B, 40, 50, 200] bool"]
+
+    DMAP --> MODE_CHECK{"mode ==<br/>balanced?"}
+
+    %% ── Balanced 路径 ──
+    MODE_CHECK -->|"YES"| STATS["③a Per-Head Burden<br/>_compute_per_head_burden()<br/>→ density[40], blocks[40], tile[40]"]
+
+    STATS --> AGSTATS["③b All-Gather Stats<br/>每个GPU贡献 H/P heads 的统计<br/>→ 全局 density/blocks/tile [40]"]
+
+    AGSTATS --> ALLOC["③c Head Allocation<br/>┌──────────────────────────┐<br/>│ P=2: DP子集和 (精确最优)    │<br/>│ P>2: LPT贪心 (大burden优先)  │<br/>│ burden = blocks or 1-density │<br/>└──────────────────────────┘<br/>→ idx_list [40] (重排后的head ID)<br/>→ num_list [12, 11, 9, 8]"]
+
+    ALLOC --> BALA2A["③d Balanced A2A<br/>x_reorder = q_shard[:, idx_list, :, :]<br/>→ 不均匀 All-to-All<br/>GPU0收12 heads → [B, 12, S_full, 128]<br/>GPU3收 8 heads → [B,  8, S_full, 128]"]
+
+    BALA2A --> PERM
+
+    %% ── Standard 路径 ──
+    MODE_CHECK -->|"NO / standard"| UNIA2A["③ Uniform A2A<br/>reshape [B,4,10,S/4,128]<br/>→ All-to-All (均匀分片)<br/>→ [B, 10, S_full, 128]<br/>所有GPU: 10 heads"]
+
+    UNIA2A --> PERM
+
+    %% ── 共用路径 ──
+    PERM["④ Permute by cluster labels<br/>permute_tensor_by_labels_triton()<br/>→ 同cluster token连续排列<br/>q_perm [B, H_local, S_full, 128]"]
+
+    PERM --> ATTN["⑤ Block-Sparse Attention<br/>dynamic_block_sparse_fwd_flashinfer()<br/>┌──────────────────────────────┐<br/>│ FlashInfer BlockSparse kernel │<br/>│ 仅计算 dynamic_map=True 的块    │<br/>│ 50 Q-blocks × 200 K-blocks     │<br/>│ 实际计算 ~5-15% 的块            │<br/>└──────────────────────────────┘<br/>→ attn_perm [B, H_local, S_full, 128]"]
+
+    ATTN --> INV["⑥ Inverse Permute<br/>apply_inverse_permutation_triton()<br/>→ 恢复原始 token 顺序<br/>[B, H_local, S_full, 128]"]
+
+    INV --> REV["⑦ Reverse A2A + All-Gather<br/>_balanced_a2a_head_to_seq() or<br/>_uniform_a2a_head_to_seq()<br/>→ [B, 40, S/4, 128]<br/>→ All-Gather → [B, 40, S_full, 128]"]
+
+    REV --> DONE(["✅ 输出"])
+
+    style INPUT fill:#0d1117,stroke:#30363d,color:#c9d1d9
+    style Q0 fill:#1f6feb,color:#fff
+    style KMS fill:#bc8cff,color:#fff
+    style DMAP fill:#bc8cff,color:#fff
+    style MODE_CHECK fill:#d29922,color:#000
+    style STATS fill:#f0883e,color:#fff
+    style AGSTATS fill:#f0883e,color:#fff
+    style ALLOC fill:#f0883e,color:#fff
+    style BALA2A fill:#f0883e,color:#fff
+    style UNIA2A fill:#58a6ff,color:#fff
+    style PERM fill:#58a6ff,color:#fff
+    style ATTN fill:#238636,color:#fff
+    style INV fill:#58a6ff,color:#fff
+    style REV fill:#1f6feb,color:#fff
+    style DONE fill:#238636,color:#fff
+</pre>
+</div>
+
+<!-- ================================================================ -->
+<div class="section-title">📦 子图C: Ring 模式 (纯序列并行)</div>
+
+<div class="note">
+<strong>并行策略：</strong>不拆 Head，只拆 Sequence。通过 <strong>Ring P2P</strong> 旋转 K/V 块，用 <strong>Online-Softmax</strong> 逐步累积完整注意力（数学等价于全注意力）。提供3种 Ring Attention 子方法。
+</div>
+
+<div class="mermaid-box">
+<pre class="mermaid">
+flowchart TD
+    Q0["⓪ Scatter: GPU_i [B, 40, S/4, 128]<br/>不拆head, 只拆序列"]
+
+    Q0 --> KMS["① SP K-Means<br/>[B*40, S/4, 128] → all-reduce 质心<br/>→ labels, centroids, sizes"]
+
+    KMS --> DMAP["② Dynamic Map<br/>→ [B, 40, 50, 200] bool"]
+
+    DMAP --> PERM["③ Permute by labels<br/>→ q_perm, k_perm, v_perm"]
+
+    PERM --> ATTN_MODE{"④ attention_mode?"}
+
+    ATTN_MODE -->|"block_sparse<br/>(近似)"| BS["Block-Sparse FlashInfer<br/>仅在本地 S/4 范围<br/>不跨GPU ≈ 近似注意力<br/>→ [B, 40, S/4, 128]"]
+
+    ATTN_MODE -->|"ring_full<br/>(精确)"| RING_MODE{"ring_method?"}
+
+    RING_MODE -->|"all_gather"| AG["All-Gather K/V<br/>→ [B, 40, S_full, 128]<br/>→ 单次 FlashInfer<br/>显存: O(P·S·D) ⚠️高"]
+
+    RING_MODE -->|"p2p_seq<br/>(默认)"| P2P_S["Ring P2P 旋转 (串行)<br/>┌──────────────────────┐<br/>│Step0: attn(K0_local) │<br/>│  → online-softmax累积│<br/>│ P2P交换K/V           │<br/>│Step1: attn(K1_neighbor)│<br/>│  → 在线合并 LSE       │<br/>│ P2P交换...            │<br/>│Step{P-1}: attn(K_last)│<br/>│归一化: output=acc/lse │<br/>└──────────────────────┘<br/>数学等价全注意力!"]
+
+    RING_MODE -->|"p2p_overlap"| P2P_O["Ring P2P + CUDA双流<br/>┌──────────────────────┐<br/>│Stream_comm: ─exch0──exch1──│<br/>│Stream_comp:  ─attn0─attn1─│<br/>│Event同步 (不等stream)     │<br/>│通信与计算重叠!            │<br/>└──────────────────────┘"]
+
+    BS --> INV
+    AG --> INV
+    P2P_S --> INV
+    P2P_O --> INV
+
+    INV["⑤ Inv-Permute → [B, 40, S/4, 128]"]
+
+    INV --> GATHER["⑥ All-Gather<br/>→ [B, 40, S_full, 128]"]
+
+    GATHER --> DONE(["✅ 输出"])
+
+    style Q0 fill:#1f6feb,color:#fff
+    style KMS fill:#bc8cff,color:#fff
+    style DMAP fill:#bc8cff,color:#fff
+    style PERM fill:#58a6ff,color:#fff
+    style ATTN_MODE fill:#d29922,color:#000
+    style RING_MODE fill:#d29922,color:#000
+    style BS fill:#f0883e,color:#fff
+    style AG fill:#f85149,color:#fff
+    style P2P_S fill:#238636,color:#fff
+    style P2P_O fill:#238636,color:#fff
+    style INV fill:#58a6ff,color:#fff
+    style GATHER fill:#1f6feb,color:#fff
+    style DONE fill:#238636,color:#fff
+</pre>
+</div>
+
+<!-- ================================================================ -->
+<div class="section-title">📦 子图D+E: Hybrid 2D Mesh (Ulysses × Ring)</div>
+
+<div class="note">
+<strong>并行策略：</strong>2D GPU网格 P = U × R。<strong>Ulysses A2A</strong>(行内/ulysses组)交换Head和序列 → 每个GPU拿到 H/R heads, S/U 序列；<strong>Ring P2P</strong>(列内/ring组)旋转K/V实现全注意力。<strong>Hybrid Balanced</strong>额外做 K-Means(全组) + Stats → 负载均衡分配。
+</div>
+
+<div class="mermaid-box">
+<pre class="mermaid">
+flowchart TD
+    subgraph TOPO["2D GPU Mesh: P=U×R=2×2=4"]
+        direction LR
+        G0["GPU0<br/>(u=0,r=0)<br/>ulysses_grp=0<br/>ring_grp=0"]
+        G1["GPU1<br/>(u=0,r=1)<br/>ulysses_grp=0<br/>ring_grp=1"]
+        G2["GPU2<br/>(u=1,r=0)<br/>ulysses_grp=1<br/>ring_grp=0"]
+        G3["GPU3<br/>(u=1,r=1)<br/>ulysses_grp=1<br/>ring_grp=1"]
+    end
+
+    SCATTER["⓪ Scatter: [B, 40, S/4, 128]"]
+
+    SCATTER --> A2A["① Ulysses A2A (ulysses组, size R=2)<br/>row内A2A: [B,40,S/4] → [B,20,S/2,128]<br/>H/R=20 heads, S/U=全序列的一半"]
+
+    A2A --> KMS{"② K-Means 组?"}
+
+    KMS -->|"Hybrid"| KMS_R["Ring组 (size U=2) 内 all-reduce<br/>GPU0↔GPU2 做 K-Means<br/>GPU1↔GPU3 做 K-Means"]
+
+    KMS -->|"Hybrid<br/>Balanced"| KMS_F["FULL cp_group (全4GPU) all-reduce<br/>→ 所有GPU看到相同统计<br/>→ 一致的分配决策"]
+
+    KMS_R --> STATS_B{"Balanced?"}
+    KMS_F --> STATS
+
+    STATS["③ Per-Head Stats<br/>_compute_per_head_burden() → [40]<br/>+ All-Gather (ulysses组内)<br/>+ _solve_head_allocation(R=2)<br/>→ idx_list, num_list"]
+
+    STATS --> BA2A["③b Balanced A2A<br/>→ [B, 18~22, S/2, 128]"]
+
+    STATS_B -->|"NO"| DMAP_H["Dynamic Map → [B,20,50,200]"]
+    STATS_B -->|"YES"| STATS
+
+    BA2A --> RING_ATTN
+    DMAP_H --> RING_ATTN
+
+    RING_ATTN["④ Ring Attention (ring组, size U=2)<br/>ring_group=0: GPU0↔GPU2 交换 K/V<br/>ring_group=1: GPU1↔GPU3 交换 K/V<br/>仅需 1 步 P2P!<br/>→ attn_out [B, H_local, S/U, 128]"]
+
+    RING_ATTN --> REV["⑤ Reverse A2A + All-Gather<br/>→ [B, 40, S/4, 128]<br/>→ All-Gather → [B, 40, S_full, 128]"]
+
+    REV --> DONE(["✅ 输出"])
+
+    style TOPO fill:#0d1117,stroke:#30363d,color:#c9d1d9
+    style G0 fill:#1f6feb,color:#fff
+    style G1 fill:#1f6feb,color:#fff
+    style G2 fill:#1f6feb,color:#fff
+    style G3 fill:#1f6feb,color:#fff
+    style SCATTER fill:#1f6feb,color:#fff
+    style A2A fill:#58a6ff,color:#fff
+    style KMS fill:#d29922,color:#000
+    style KMS_R fill:#bc8cff,color:#fff
+    style KMS_F fill:#bc8cff,color:#fff
+    style STATS_B fill:#d29922,color:#000
+    style STATS fill:#f0883e,color:#fff
+    style BA2A fill:#f0883e,color:#fff
+    style DMAP_H fill:#bc8cff,color:#fff
+    style RING_ATTN fill:#238636,color:#fff
+    style REV fill:#1f6feb,color:#fff
+    style DONE fill:#238636,color:#fff
+</pre>
+</div>
+
+<!-- ================================================================ -->
+<div class="section-title">🌐 三、完整 Pipeline: 原始数据 → 视频 (端到端)</div>
+
+<div class="mermaid-box">
+<pre class="mermaid">
+flowchart TD
+    subgraph ENCODE["① 文本编码"]
+        TXT["Prompt: 'A cat walks...'"]
+        TOK["T5 Tokenizer<br/>→ token_ids [1, 25]"]
+        T5["T5 Encoder<br/>→ text_emb [1, 25, 4096]"]
+        PROJ["Linear Projection<br/>→ text_emb [1, 25, 5120]"]
+        TXT --> TOK --> T5 --> PROJ
+    end
+
+    subgraph INIT["② 噪声初始化"]
+        NOISE["randn → [1, 16, 21, 45, 80]<br/>z_dim=16, T_comp=21, H/8=45, W/8=80"]
+        SCHED["UniPCMultistepScheduler<br/>timesteps = [1000, 980, ..., 20, 0]<br/>50 steps, flow_shift=5.0"]
+    end
+
+    subgraph LOOP["③ 去噪循环 (50 steps × 40 layers)"]
+        CFG["CFG Expand<br/>latents [2, 16, 21, 45, 80]"]
+        PATCH["Patch Embedding (Conv3d)<br/>patch=(1,2,2), stride=(1,2,2)<br/>→ [2, 18480, 5120]"]
+        CONCAT["Concat text+video<br/>→ hidden_states [2, 18505, 5120]"]
+
+        subgraph LAYER["×40 Transformer Blocks"]
+            SA["Self-Attention (attn1)<br/>┌─────────────────────────────┐<br/>│ full_attention? → SDPA     │<br/>│ sparse? → V3 SP (5种模式)   │<br/>│ → [2, 40, 18505, 128]      │<br/>└─────────────────────────────┘"]
+            CA["Cross-Attention (attn2)<br/>q=hidden, kv=text_emb<br/>→ [2, 18505, 5120]"]
+            FFN["FFN (gated MLP)<br/>→ [2, 18505, 5120]"]
+            SA --> CA --> FFN
+        end
+
+        UNPATCH["Unpatchify<br/>→ [2, 16, 21, 45, 80]"]
+        STEP["Scheduler.step()<br/>UniPC predictor+corrector<br/>→ updated latents"]
+
+        CFG --> PATCH --> CONCAT --> LAYER --> UNPATCH --> STEP
+        STEP -.->|"循环 50 次"| CFG
+    end
+
+    subgraph DECODE["④ VAE 解码"]
+        VAE["Wan 3D VAE Decoder<br/>16ch → 时间+空间上采样<br/>→ [1, 3, 81, 720, 1280]"]
+    end
+
+    subgraph EXPORT["⑤ 视频导出"]
+        VID["export_to_video()<br/>81帧 × 720×1280 RGB<br/>H.264编码 → output.mp4<br/>16fps ≈ 5秒视频 ✅"]
+    end
+
+    PROJ --> LOOP
+    NOISE --> LOOP
+    LOOP --> DECODE --> EXPORT
+
+    style ENCODE fill:#0d1117,stroke:#30363d,color:#c9d1d9
+    style INIT fill:#0d1117,stroke:#30363d,color:#c9d1d9
+    style LOOP fill:#0d1117,stroke:#30363d,color:#c9d1d9
+    style DECODE fill:#0d1117,stroke:#30363d,color:#c9d1d9
+    style EXPORT fill:#0d1117,stroke:#30363d,color:#c9d1d9
+    style SA fill:#f0883e,color:#fff
+    style VID fill:#238636,color:#fff
+    style TXT fill:#1f6feb,color:#fff
+    style NOISE fill:#1f6feb,color:#fff
+</pre>
+</div>
+
+<!-- ================================================================ -->
+<div class="section-title">⚖️ 四、SVG vs V3 SP 核心对比</div>
+
+<table class="comparison-table">
+<tr><th width="18%">维度</th><th width="41%">原始 SVG</th><th width="41%">并行 SP (V3)</th></tr>
+<tr>
+  <td>🎯 <strong>稀疏策略</strong></td>
+  <td>预定义几何Mask<br/>(空间三对角 / 时间条纹)</td>
+  <td>K-Means 动态聚类<br/>(内容感知, 每步重新计算)</td>
+</tr>
+<tr>
+  <td>🔍 <strong>Mask 粒度</strong></td>
+  <td>Per-Head 二选一<br/>整个 head 用同一种 mask</td>
+  <td>Per-(head, Q-cluster, K-cluster)<br/>50×200=10K 个块独立决策</td>
+</tr>
+<tr>
+  <td>📊 <strong>选择机制</strong></td>
+  <td>随机采样 64 行 Q<br/>在线计算 MSE → 选最优 mask</td>
+  <td>质心相似度 × cluster大小<br/>top_p=0.9 保留最相关的块</td>
+</tr>
+<tr>
+  <td>🖥️ <strong>并行方式</strong></td>
+  <td>单GPU<br/>(无分布式通信)</td>
+  <td>5种模式: Ulysses A2A / Ring P2P<br/>/ Hybrid 2D Mesh</td>
+</tr>
+<tr>
+  <td>⚡ <strong>负载均衡</strong></td>
+  <td>无<br/>(每种 mask 计算量固定)</td>
+  <td>LPT 贪心 / DP 精确<br/>按 per-head burden 分配</td>
+</tr>
+<tr>
+  <td>📏 <strong>计算精度</strong></td>
+  <td>近似<br/>(固定窗口内)</td>
+  <td>近似(block_sparse) 或<br/>精确(ring_full, 数学等价全注意力)</td>
+</tr>
+<tr>
+  <td>💾 <strong>显存</strong></td>
+  <td>O(S²) attention score</td>
+  <td>O(S/P · H_local) 每GPU</td>
+</tr>
+<tr>
+  <td>🌐 <strong>通信</strong></td>
+  <td>无</td>
+  <td>A2A + All-Gather + P2P + All-Reduce</td>
+</tr>
+<tr>
+  <td>🏷️ <strong>设计哲学</strong></td>
+  <td>"我知道视频有时空结构<br/>所以设计 mask 让模型二选一"<br/>→ 先验注入</td>
+  <td>"我不知道哪些 token 相关<br/>让 K-Means 帮我发现"<br/>→ 数据驱动 + 并行扩展</td>
+</tr>
+</table>
+
+<script>
+  mermaid.initialize({
+    startOnLoad: true,
+    theme: 'default',
+    flowchart: { useMaxWidth: true, htmlLabels: true, curve: 'basis' },
+    securityLevel: 'loose'
+  });
+</script>
+
+</body>
+</html>

@@ -34,6 +34,7 @@ from .placement import (
     wan_sparse_head_placement,
 )
 from .sparse_ulysses import SparseUlyssesSAPAttention, create_sparse_ulysses_attention
+from .sparse_ulysses_v3 import SparseUlyssesV3Attention
 from .utils import (
     create_block_mask_cached,
     flashinfer_sparse_attn_forward,
@@ -408,6 +409,24 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
     sparse_ulysses_v2 = None
     sparse_ulysses_v2_cp_group = None
 
+    # ── Sparse Ulysses Standard (non-balanced baseline) ──
+    # Pure uniform Ulysses: H/P heads per rank, no load balancing.
+    use_sparse_ulysses_standard: bool = False
+    sparse_ulysses_standard = None
+    sparse_ulysses_standard_cp_group = None
+
+    # ── Sparse Ulysses V3 (unified Ulysses × Ring 2D parallelism) ──
+    # Supports four modes: "ulysses_standard" | "ulysses_balanced" | "ring" | "hybrid".
+    # Controlled by --sparse_ulysses_v3 CLI flag.  Mutually exclusive with V1/V2/Standard.
+    use_sparse_ulysses_v3: bool = False
+    sparse_ulysses_v3: SparseUlyssesV3Attention = None
+    sparse_ulysses_v3_cp_group = None
+    sparse_ulysses_v3_mode: str = "ulysses_balanced"  # "ulysses_standard" | "ulysses_balanced" | "ring" | "hybrid"
+    sparse_ulysses_v3_ulysses_size: int = 1        # U (for hybrid mode)
+    sparse_ulysses_v3_ring_size: int = 1            # R (for hybrid mode)
+    sparse_ulysses_v3_attn_mode: str = "block_sparse"  # "block_sparse" | "ring_full"
+    sparse_ulysses_v3_ring_method: str = "p2p_seq"  # "all_gather" | "p2p_seq" | "p2p_overlap"
+
     @time_logging_decorator("Level 3.7 - kmeans init")
     def kmeans_init(self, query, key, layer_idx):
         cfg, num_heads, seq_len, dim = query.size()
@@ -673,12 +692,172 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
             output = output.to(query.device)
         return output, timing
 
+    # ── Sparse Ulysses Standard (non-balanced baseline) attention ─────
+    @time_logging_decorator("Level 2 - sparse ulysses standard attention")
+    def _sparse_ulysses_standard_attention(self, query, key, value, timestep, is_ear=False):
+        """Standard (non-balanced) sparse Ulysses — uniform H/P heads per rank."""
+        su = self.sparse_ulysses_standard
+
+        from ...kmeans_utils import (
+            batch_kmeans_Euclid,
+            identify_dynamic_map,
+            dynamic_block_sparse_fwd_flashinfer,
+            dynamic_block_sparse_prune_fwd_flashinfer,
+            scatter_mean_fused,
+        )
+        from ...kernels.triton.permute import (
+            apply_inverse_permutation_triton,
+            permute_tensor_by_labels_triton,
+        )
+
+        def kmeans_adapter(q_full, k_full, layer_idx, init_centroids=None):
+            cfg, H_loc, S, dim = q_full.shape
+            # Standard Ulysses: warm-start from cached centroids when available
+            # (same logic as V2 adapter).
+            if init_centroids is not None:
+                init_qc, init_kc = init_centroids
+                n_iters = self.kmeans_iter_step if self.kmeans_iter_step > 0 else 2
+                init_qc = init_qc.reshape(cfg * H_loc, self.num_q_centroids, dim)
+                init_kc = init_kc.reshape(cfg * H_loc, self.num_k_centroids, dim)
+            else:
+                init_qc, init_kc = None, None
+                n_iters = self.kmeans_iter_init if self.kmeans_iter_init > 0 else self.kmeans_iter_step
+            qlabels, qcentroids, qcluster_sizes, qiter = batch_kmeans_Euclid(
+                q_full.view(cfg * H_loc, S, dim),
+                n_clusters=self.num_q_centroids,
+                max_iters=n_iters,
+                init_centroids=init_qc,
+            )
+            klabels, kcentroids, kcluster_sizes, kiter = batch_kmeans_Euclid(
+                k_full.view(cfg * H_loc, S, dim),
+                n_clusters=self.num_k_centroids,
+                max_iters=n_iters,
+                init_centroids=init_kc,
+            )
+            return qlabels, qcentroids, qcluster_sizes, qiter, \
+                   klabels, kcentroids, kcluster_sizes, kiter
+
+        def identify_map_adapter(qc_v, kc_v, qc_sz, kc_sz, p, min_kc):
+            return identify_dynamic_map(qc_v, kc_v, qc_sz, kc_sz, p, min_kc)
+
+        def block_sparse_adapter(*a, **kw):
+            if is_ear:
+                return dynamic_block_sparse_prune_fwd_flashinfer(*a, **kw)
+            return dynamic_block_sparse_fwd_flashinfer(*a, **kw)
+
+        def permute_adapter(tensor, labels, dim, **kw):
+            return permute_tensor_by_labels_triton(tensor, labels, dim, **kw)
+
+        def inv_permute_adapter(tensor, sorted_indices, dim):
+            return apply_inverse_permutation_triton(tensor, sorted_indices, dim)
+
+        output, timing = su.forward(
+            query, key, value, self.layer_idx, timestep,
+            kmeans_step_fn=kmeans_adapter,
+            identify_map_fn=identify_map_adapter,
+            block_sparse_fn=block_sparse_adapter,
+            permute_fn=permute_adapter,
+            inv_permute_fn=inv_permute_adapter,
+            scatter_mean_fn=scatter_mean_fused,
+            is_ear=is_ear,
+            is_full_attention=False,
+        )
+        if output.device != query.device:
+            output = output.to(query.device)
+        return output, timing
+
+    # ── Sparse Ulysses V3 (unified Ulysses × Ring 2D) attention ─────────
+    @time_logging_decorator("Level 2 - sparse ulysses v3 attention")
+    def _sparse_ulysses_v3_attention(self, query, key, value, timestep, is_ear=False, gather_output=True):
+        """Unified three-mode sparse Ulysses V3 (supports ring/hybrid/ulysses).
+
+        When ``gather_output=False`` and mode is ``"ring"``, the final
+        all_gather is skipped — consecutive ring layers save one collective.
+        """
+        su = self.sparse_ulysses_v3
+
+        from ...kmeans_utils import (
+            batch_kmeans_Euclid,
+            batch_kmeans_euclid_sp,
+            identify_dynamic_map,
+            dynamic_block_sparse_fwd_flashinfer,
+            dynamic_block_sparse_prune_fwd_flashinfer,
+            scatter_mean_fused,
+        )
+        from ...kernels.triton.permute import (
+            apply_inverse_permutation_triton,
+            permute_tensor_by_labels_triton,
+        )
+
+        def kmeans_adapter(q_full, k_full, layer_idx, init_centroids=None):
+            """K-Means adapter for V3.
+
+            In ring/hybrid modes, K-Means is run directly via batch_kmeans_euclid_sp
+            inside V3's forward (not through this adapter).  This adapter is only
+            called in ulysses mode, same as V2.
+            """
+            cfg, H_loc, S, dim = q_full.shape
+            if init_centroids is not None:
+                init_qc, init_kc = init_centroids
+                n_iters = self.kmeans_iter_step if self.kmeans_iter_step > 0 else 2
+                init_qc = init_qc.reshape(cfg * H_loc, self.num_q_centroids, dim)
+                init_kc = init_kc.reshape(cfg * H_loc, self.num_k_centroids, dim)
+            else:
+                init_qc, init_kc = None, None
+                n_iters = self.kmeans_iter_init if self.kmeans_iter_init > 0 else self.kmeans_iter_step
+            qlabels, qcentroids, qcluster_sizes, qiter = batch_kmeans_Euclid(
+                q_full.view(cfg * H_loc, S, dim),
+                n_clusters=self.num_q_centroids,
+                max_iters=n_iters,
+                init_centroids=init_qc,
+            )
+            klabels, kcentroids, kcluster_sizes, kiter = batch_kmeans_Euclid(
+                k_full.view(cfg * H_loc, S, dim),
+                n_clusters=self.num_k_centroids,
+                max_iters=n_iters,
+                init_centroids=init_kc,
+            )
+            return qlabels, qcentroids, qcluster_sizes, qiter, \
+                   klabels, kcentroids, kcluster_sizes, kiter
+
+        def identify_map_adapter(qc_v, kc_v, qc_sz, kc_sz, p, min_kc):
+            return identify_dynamic_map(qc_v, kc_v, qc_sz, kc_sz, p, min_kc)
+
+        def block_sparse_adapter(*a, **kw):
+            if is_ear:
+                return dynamic_block_sparse_prune_fwd_flashinfer(*a, **kw)
+            return dynamic_block_sparse_fwd_flashinfer(*a, **kw)
+
+        def permute_adapter(tensor, labels, dim, **kw):
+            return permute_tensor_by_labels_triton(tensor, labels, dim, **kw)
+
+        def inv_permute_adapter(tensor, sorted_indices, dim):
+            return apply_inverse_permutation_triton(tensor, sorted_indices, dim)
+
+        output, timing = su.forward(
+            query, key, value, self.layer_idx, timestep,
+            kmeans_step_fn=kmeans_adapter,
+            identify_map_fn=identify_map_adapter,
+            block_sparse_fn=block_sparse_adapter,
+            permute_fn=permute_adapter,
+            inv_permute_fn=inv_permute_adapter,
+            scatter_mean_fn=scatter_mean_fused,
+            is_ear=is_ear,
+            is_full_attention=False,
+            gather_output=gather_output,
+        )
+        if output.device != query.device:
+            output = output.to(query.device)
+        return output, timing
+
     # ── Original attention_core_logic (with sparse Ulysses branch) ────
     def attention_core_logic(self, query, key, value, timestep):
         cfg, num_heads, seq_len, dim = query.size()
 
+        _use_v3 = getattr(self, 'use_sparse_ulysses_v3', False) and self.sparse_ulysses_v3 is not None
         _use_v2 = getattr(self, 'use_sparse_ulysses_v2', False) and self.sparse_ulysses_v2 is not None
-        _use_su = (not _use_v2) and getattr(self, 'use_sparse_ulysses', False) and self.sparse_ulysses is not None
+        _use_su = getattr(self, 'use_sparse_ulysses', False) and self.sparse_ulysses is not None
+        _use_standard = getattr(self, 'use_sparse_ulysses_standard', False) and self.sparse_ulysses_standard is not None
 
         context_length, num_frame, frame_size = self.context_length, self.num_frame, self.frame_size
 
@@ -694,9 +873,15 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
         if (timestep.item() if hasattr(timestep, 'item') else timestep) > self.first_times_fp:
             full_attention_flag = True
 
-        # ── Full attention: identical for V2 and non-V2 ────────────
+        # ── Full attention: warm up centroids for sparse phase ─────
         if full_attention_flag:
-            if (not _use_v2) and (not _use_su) and self.zero_step_kmeans_init:
+            # V2/V3 centroid warmup: seed cache during dense phase so the first
+            # sparse step can warm-start K-Means (cheap) instead of cold-start.
+            if _use_v3 and self.zero_step_kmeans_init:
+                self.sparse_ulysses_v3.warmup_centroids(query, key, self.layer_idx)
+            elif _use_v2 and self.zero_step_kmeans_init:
+                self.sparse_ulysses_v2.warmup_centroids(query, key, self.layer_idx)
+            elif (not _use_v3) and (not _use_v2) and (not _use_su) and (not _use_standard) and self.zero_step_kmeans_init:
                 video_length = self.num_frame * self.frame_size
                 query_video = query[:, :, :video_length, :].contiguous()
                 key_video = key[:, :, :video_length, :].contiguous()
@@ -706,9 +891,19 @@ class WanAttn_SAPAttn_Processor(WanAttn_SVGAttn_Processor2_0):
             return output_hidden_states.reshape(cfg, num_heads, seq_len, dim)
 
         # ── Sparse attention path ──────────────────────────────────
+        # V3: unified Ulysses × Ring 2D parallelism
+        if _use_v3:
+            result, _ = self._sparse_ulysses_v3_attention(query, key, value, timestep, is_ear=False)
+            return result.reshape(cfg, num_heads, seq_len, dim)
+
         # V2: in-step two-phase rebalanced sparse Ulysses
         if _use_v2:
             result, _ = self._sparse_ulysses_v2_attention(query, key, value, timestep, is_ear=False)
+            return result.reshape(cfg, num_heads, seq_len, dim)
+
+        # Standard: non-balanced baseline sparse Ulysses
+        if _use_standard:
+            result, _ = self._sparse_ulysses_standard_attention(query, key, value, timestep, is_ear=False)
             return result.reshape(cfg, num_heads, seq_len, dim)
 
         # V1: cross-step cached sparse Ulysses
@@ -846,8 +1041,10 @@ class WanAttn_EARAttn_Processor(WanAttn_SAPAttn_Processor):
     def attention_core_logic(self, query, key, value, timestep):
         cfg, num_heads, seq_len, dim = query.size()
 
+        _use_v3 = getattr(self, 'use_sparse_ulysses_v3', False) and self.sparse_ulysses_v3 is not None
         _use_v2 = getattr(self, 'use_sparse_ulysses_v2', False) and self.sparse_ulysses_v2 is not None
-        _use_su = (not _use_v2) and getattr(self, 'use_sparse_ulysses', False) and self.sparse_ulysses is not None
+        _use_su = getattr(self, 'use_sparse_ulysses', False) and self.sparse_ulysses is not None
+        _use_standard = getattr(self, 'use_sparse_ulysses_standard', False) and self.sparse_ulysses_standard is not None
 
         context_length, num_frame, frame_size = self.context_length, self.num_frame, self.frame_size
 
@@ -863,9 +1060,15 @@ class WanAttn_EARAttn_Processor(WanAttn_SAPAttn_Processor):
         if (timestep.item() if hasattr(timestep, 'item') else timestep) > self.first_times_fp:
             full_attention_flag = True
 
-        # ── Full attention: identical for V2 and non-V2 ────────────
+        # ── Full attention: warm up centroids for sparse phase ─────
         if full_attention_flag:
-            if (not _use_v2) and (not _use_su) and self.zero_step_kmeans_init:
+            # V2/V3 centroid warmup: seed cache during dense phase so the first
+            # sparse step can warm-start K-Means (cheap) instead of cold-start.
+            if _use_v3 and self.zero_step_kmeans_init:
+                self.sparse_ulysses_v3.warmup_centroids(query, key, self.layer_idx)
+            elif _use_v2 and self.zero_step_kmeans_init:
+                self.sparse_ulysses_v2.warmup_centroids(query, key, self.layer_idx)
+            elif (not _use_v3) and (not _use_v2) and (not _use_su) and (not _use_standard) and self.zero_step_kmeans_init:
                 video_length = self.num_frame * self.frame_size
                 query_video = query[:, :, :video_length, :].contiguous()
                 key_video = key[:, :, :video_length, :].contiguous()
@@ -875,9 +1078,19 @@ class WanAttn_EARAttn_Processor(WanAttn_SAPAttn_Processor):
             return output_hidden_states.reshape(cfg, num_heads, seq_len, dim)
 
         # ── Sparse attention path ──────────────────────────────────
+        # V3: unified Ulysses × Ring 2D parallelism (EAR variant)
+        if _use_v3:
+            result, _ = self._sparse_ulysses_v3_attention(query, key, value, timestep, is_ear=True)
+            return result.reshape(cfg, num_heads, seq_len, dim)
+
         # V2: in-step two-phase rebalanced sparse Ulysses (EAR variant)
         if _use_v2:
             result, _ = self._sparse_ulysses_v2_attention(query, key, value, timestep, is_ear=True)
+            return result.reshape(cfg, num_heads, seq_len, dim)
+
+        # Standard: non-balanced baseline sparse Ulysses (EAR variant)
+        if _use_standard:
+            result, _ = self._sparse_ulysses_standard_attention(query, key, value, timestep, is_ear=True)
             return result.reshape(cfg, num_heads, seq_len, dim)
 
         # Legacy sparse Ulysses EAR branch

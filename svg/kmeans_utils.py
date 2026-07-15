@@ -1,5 +1,6 @@
 import flashinfer
 import torch
+import torch.distributed as dist
 import torch.nn.functional as F
 import triton
 import triton.language as tl
@@ -389,9 +390,49 @@ def triton_centroid_update_sorted_euclid(
     BLOCK_N : int, optional
         Tokens per Triton program (affects occupancy/perf).
     """
+    K = old_centroids.shape[1]  # use explicit K to preserve empty tail clusters
+    centroid_sums, centroid_cnts = triton_centroid_accumulate_sorted_euclid(
+        x, cluster_ids, K=K, BLOCK_N=BLOCK_N,
+    )
+    B, _K, D = centroid_sums.shape
+
+    # Convert sums to means; replace empty clusters with old centroids
+    counts_f = centroid_cnts.to(torch.float32).unsqueeze(-1).clamp(min=1.0)
+    centroids = centroid_sums / counts_f
+    empty_mask = (centroid_cnts == 0).unsqueeze(-1)
+    centroids = torch.where(empty_mask, old_centroids.to(torch.float32), centroids)
+    return centroids.to(x.dtype), centroid_cnts
+
+
+def triton_centroid_accumulate_sorted_euclid(
+    x: torch.Tensor, cluster_ids: torch.Tensor, *, K: int = None, BLOCK_N: int = 256
+):
+    """Accumulate per-cluster sums and counts (no normalization).
+
+    Returns raw float32 sums and int32 counts so callers can all-reduce
+    across GPUs before normalizing — the key primitive for seq-parallel K-Means.
+
+    Parameters
+    ----------
+    x : Tensor [B, N, D]
+        Input feature vectors.
+    cluster_ids : LongTensor [B, N]
+        Cluster assignment for each point (NOT required to be pre-sorted).
+    K : int, optional
+        Number of centroids. If None, inferred from max(cluster_ids) + 1.
+        Explicitly pass K to avoid dropping empty clusters at the tail.
+
+    Returns
+    -------
+    centroid_sums : Tensor [B, K, D]  float32
+        Sum of all points assigned to each cluster.
+    centroid_cnts : Tensor [B, K]     int32
+        Number of points assigned to each cluster.
+    """
     assert x.is_cuda and cluster_ids.is_cuda, "Inputs must be on CUDA device"
     B, N, D = x.shape
-    K = old_centroids.shape[1]
+    if K is None:
+        K = int(cluster_ids.max().item()) + 1
 
     # Batch-wise sort of cluster assignments
     sorted_cluster_ids, sorted_idx = torch.sort(cluster_ids, dim=-1)
@@ -402,8 +443,8 @@ def triton_centroid_update_sorted_euclid(
 
     grid = (triton.cdiv(N, BLOCK_N), B)
     _centroid_update_chunk_kernel[grid](
-        x,  # original features
-        sorted_idx_int,  # gather indices
+        x,
+        sorted_idx_int,
         sorted_cluster_ids.to(torch.int32),
         centroid_sums,
         centroid_cnts,
@@ -413,13 +454,7 @@ def triton_centroid_update_sorted_euclid(
         K,
         BLOCK_N=BLOCK_N,
     )
-
-    # Convert sums to means; replace empty clusters with old centroids
-    counts_f = centroid_cnts.to(torch.float32).unsqueeze(-1).clamp(min=1.0)
-    centroids = centroid_sums / counts_f
-    empty_mask = (centroid_cnts == 0).unsqueeze(-1)
-    centroids = torch.where(empty_mask, old_centroids.to(torch.float32), centroids)
-    return centroids.to(x.dtype), centroid_cnts
+    return centroid_sums, centroid_cnts
 
 
 # ===============================================================
@@ -701,6 +736,10 @@ def batch_kmeans_Euclid(x, n_clusters, max_iters=100, tol=1e-4, init_centroids=N
     """
     B, N, D = x.shape
 
+    # Guard: at least 1 iteration so cluster_ids is always bound
+    if max_iters <= 0:
+        max_iters = 1
+
     # Pre-compute squared L2 norm of all points (constant during iterations)
     x_sq = (x**2).sum(dim=-1)  # (B, N)
 
@@ -733,6 +772,144 @@ def batch_kmeans_Euclid(x, n_clusters, max_iters=100, tol=1e-4, init_centroids=N
 
     return cluster_ids, centroids, cluster_sizes, it + 1
     # return cluster_ids.clone(), centroids.clone(), cluster_sizes.clone(), it + 1
+
+
+# ═══════════════════════════════════════════════════════════════════════════════
+# Sequence-Parallel K-Means (all-reduce across GPUs along the sequence dimension)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+
+@time_logging_decorator("Level 4 - seq-parallel kmeans euclid iter")
+def _euclid_iter_sp(x, x_sq, centroids, cp_group):
+    """One iteration of seq-parallel Euclidean K-Means.
+
+    Each GPU holds a chunk of the sequence (S/P tokens) for all heads.
+    1. Local assignment (no communication)
+    2. Local accumulation of per-cluster sums & counts
+    3. All-reduce to get global sums & counts
+    4. Normalize to get global centroids
+    5. Convergence check (same on all GPUs — no extra all-reduce needed)
+
+    Args:
+        x:          [B, N_local, D]  local sequence chunk
+        x_sq:       [B, N_local]    squared norms
+        centroids:  [B, K, D]       replicated centroids (same on all GPUs)
+        cp_group:   process group for all-reduce
+
+    Returns:
+        centroids_new:  [B, K, D]  global centroids (same on all GPUs)
+        center_shift:   scalar     max centroid movement (same on all GPUs)
+        cluster_ids:    [B, N_local]  local cluster assignments
+        cluster_sizes:  [B, K]       global cluster sizes (same on all GPUs)
+    """
+    # ① Local assignment (no communication)
+    cluster_ids = euclid_assign_triton(x, centroids, x_sq)
+
+    # ② Local accumulation → raw sums & counts (float32 precision)
+    local_sums, local_cnts = triton_centroid_accumulate_sorted_euclid(
+        x, cluster_ids, K=centroids.shape[1])
+
+    P = dist.get_world_size(cp_group) if cp_group is not None else 1
+
+    if P > 1:
+        # ③ All-reduce sums and counts across GPUs
+        dist.all_reduce(local_sums, op=dist.ReduceOp.SUM, group=cp_group)
+        dist.all_reduce(local_cnts, op=dist.ReduceOp.SUM, group=cp_group)
+
+    # ④ Normalize to get global centroids
+    cnts_f = local_cnts.to(torch.float32).unsqueeze(-1).clamp(min=1.0)
+    centroids_new = local_sums / cnts_f
+
+    # Fill empty clusters with old centroids
+    empty_mask = (local_cnts == 0).unsqueeze(-1)
+    centroids_new = torch.where(empty_mask, centroids.to(torch.float32), centroids_new)
+    centroids_new = centroids_new.to(x.dtype)
+
+    # ⑤ Convergence check: centroids_new and centroids are identical on all
+    #    GPUs after all-reduce, so the shift is also identical — no extra
+    #    all-reduce needed!
+    shift = (centroids_new.to(torch.float32) - centroids.to(torch.float32)).norm(dim=-1).max()
+
+    return centroids_new, shift, cluster_ids, local_cnts
+
+
+@time_logging_decorator("Level 4 - batch kmeans euclid seq-parallel")
+def batch_kmeans_euclid_sp(
+    x, n_clusters, cp_group, max_iters=100, tol=1e-4,
+    init_centroids=None, verbose=False,
+):
+    """Sequence-parallel batched KMeans via all-reduce.
+
+    Each GPU holds a chunk of the sequence: x is [B, N_local, D] where
+    N_local = S/P.  Centroids are replicated across all GPUs.
+
+    Mathematically equivalent to single-GPU ``batch_kmeans_Euclid`` on the
+    concatenated full sequence — no approximations.
+
+    Args:
+        x:              [B, N_local, D] local sequence chunk
+        n_clusters:     K — number of clusters
+        cp_group:       process group for all-reduce (None → single-GPU fallback)
+        max_iters:      maximum iterations
+        tol:            convergence tolerance on centroid movement
+        init_centroids: [B, K, D] optional initial centroids (must be same on all GPUs)
+        verbose:        print per-iteration info (rank 0 only)
+
+    Returns:
+        cluster_ids:    [B, N_local]  local cluster assignments
+        centroids:      [B, K, D]     global centroids (same on all GPUs)
+        cluster_sizes:  [B, K]        global cluster sizes (same on all GPUs)
+        n_iters:        int           actual iterations executed
+    """
+    B, N_local, D = x.shape
+    P = dist.get_world_size(cp_group) if cp_group is not None else 1
+    rank = dist.get_rank(cp_group) if cp_group is not None else 0
+
+    # Guard: at least 1 iteration so cluster_ids is always bound
+    if max_iters <= 0:
+        max_iters = 1
+
+    # Pre-compute squared L2 norm of all points
+    x_sq = (x ** 2).sum(dim=-1)  # [B, N_local]
+
+    if init_centroids is None:
+        # Synchronise random init: rank 0 generates, broadcast to all
+        if P > 1 and rank == 0:
+            indices = torch.randint(0, N_local, (B, n_clusters), device=x.device)
+            centroids = torch.gather(x, dim=1, index=indices[..., None].expand(-1, -1, D))
+        elif P > 1:
+            centroids = torch.empty(B, n_clusters, D, device=x.device, dtype=x.dtype)
+        else:
+            indices = torch.randint(0, N_local, (B, n_clusters), device=x.device)
+            centroids = torch.gather(x, dim=1, index=indices[..., None].expand(-1, -1, D))
+
+        if P > 1:
+            # Broadcast initial centroids so all GPUs start from the same state
+            centroids = centroids.contiguous()
+            dist.broadcast(centroids, src=0, group=cp_group)
+    else:
+        centroids = init_centroids
+
+    centroids = centroids.view(B, n_clusters, D)
+
+    for it in range(max_iters):
+        centroids_new, center_shift, cluster_ids, cluster_sizes = _euclid_iter_sp(
+            x, x_sq, centroids, cp_group,
+        )
+
+        if verbose and rank == 0:
+            print(f"[SP-KMeans] iter {it}, center_shift={center_shift.item():.6f}")
+
+        if center_shift < tol:
+            break
+        centroids = centroids_new
+
+    # Final assignment on converged centroids
+    if it == 0 or center_shift >= tol:
+        # Already have the final assignment from last iteration
+        pass
+
+    return cluster_ids, centroids, cluster_sizes, it + 1
 
 
 # batch_kmeans_Euclid = torch.compile(batch_kmeans_Euclid, dynamic=True, mode="reduce-overhead")
